@@ -4,10 +4,45 @@
 
 #include <QDateTime>
 #include <QFontMetrics>
+#include <QFrame>
 #include <QHBoxLayout>
+#include <QPainter>
 #include <QScrollArea>
 
 namespace af {
+
+// Responsive single-line label that dynamically elides to its real laid-out width
+// instead of clipping to a hardcoded pixel constant.
+class SidebarElidedLabel : public QWidget {
+public:
+    explicit SidebarElidedLabel(const QString& text, const QColor& color, qreal fontPx, bool bold, QWidget* parent = nullptr)
+        : QWidget(parent), text_(text), color_(color) {
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        QFont f = font();
+        f.setPixelSize(qRound(fontPx));
+        f.setWeight(bold ? QFont::DemiBold : QFont::Normal);
+        setFont(f);
+        setFixedHeight(qMax(18, QFontMetrics(f).height() + 2));
+    }
+
+    QSize minimumSizeHint() const override { return QSize(24, height()); }
+    QSize sizeHint() const override { return QSize(QFontMetrics(font()).horizontalAdvance(text_), height()); }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::TextAntialiasing, true);
+        p.setFont(font());
+        p.setPen(color_);
+        const QString elided = p.fontMetrics().elidedText(text_, Qt::ElideRight, qMax(0, width()));
+        p.drawText(rect(), Qt::AlignLeft | Qt::AlignVCenter, elided);
+    }
+
+private:
+    QString text_;
+    QColor color_;
+};
 
 static void clearSidebarLayout(QLayout* lay) {
     if (!lay) return;
@@ -112,11 +147,21 @@ SidebarPanel::SidebarPanel(QWidget* parent) : QWidget(parent) {
 
     root->addWidget(navBox);
 
-    // 3. Projects Section Header
+    // 3. Subtle Divider + Projects Section Header (Level 0)
+    auto* divWrap = new QWidget(this);
+    divWrap->setStyleSheet("background: transparent;");
+    auto* dl = new QHBoxLayout(divWrap);
+    dl->setContentsMargins(12, 2, 12, 2);
+    projectsDivider_ = new QFrame(divWrap);
+    projectsDivider_->setFixedHeight(1);
+    dl->addWidget(projectsDivider_);
+    root->addWidget(divWrap);
+
     auto* projHdr = new QWidget(this);
     projHdr->setStyleSheet("background: transparent;");
     auto* phl = new QHBoxLayout(projHdr);
-    phl->setContentsMargins(16, 8, 10, 4);
+    // Exact pixel alignment: text starts at x=14px; right action button aligns with W-12px below!
+    phl->setContentsMargins(14, 8, 12, 4);
     phl->setSpacing(4);
 
     projectsHdrLbl_ = new QLabel("项目", projHdr);
@@ -129,7 +174,7 @@ SidebarPanel::SidebarPanel(QWidget* parent) : QWidget(parent) {
     phl->addWidget(addProjectBtn_);
     root->addWidget(projHdr);
 
-    // 4. Scrollable Projects & Nested Threads Tree (1:1 Codex Desktop!)
+    // 4. Scrollable 3-Level Projects & Nested Threads Tree
     auto* scroll = new QScrollArea(this);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
@@ -141,7 +186,7 @@ SidebarPanel::SidebarPanel(QWidget* parent) : QWidget(parent) {
     treeBody_->setStyleSheet("background: transparent;");
     treeLay_ = new QVBoxLayout(treeBody_);
     treeLay_->setContentsMargins(8, 2, 8, 14);
-    treeLay_->setSpacing(4);
+    treeLay_->setSpacing(2);
     treeLay_->addStretch(1);
     scroll->setWidget(treeBody_);
     root->addWidget(scroll, 1);
@@ -158,9 +203,19 @@ void SidebarPanel::setTheme(const ThemePalette& theme) {
 void SidebarPanel::setData(const std::vector<ProjectRecord>& projects,
                            const std::vector<ThreadRecord>& allThreads,
                            const QString& activeThreadId) {
+    const bool threadChanged = (activeThreadId_ != activeThreadId);
     projects_ = projects;
     threads_ = allThreads;
     activeThreadId_ = activeThreadId;
+    // Automatically expand the project owning a newly selected thread so it is never hidden
+    if (threadChanged && !activeThreadId_.isEmpty()) {
+        for (const auto& t : threads_) {
+            if (t.id == activeThreadId_) {
+                collapsedProjectIds_.remove(t.projectId);
+                break;
+            }
+        }
+    }
     rebuildProjectTree();
 }
 
@@ -200,8 +255,11 @@ void SidebarPanel::applyThemeStyles() {
     settingsBtn_->setIcon(renderVectorIcon(IconId::Settings, th.inkSecondary, 15));
     settingsBtn_->setStyleSheet(iconBtnQss);
 
-    addProjectBtn_->setIcon(renderVectorIcon(IconId::Plus, th.inkMuted, 13));
+    addProjectBtn_->setIcon(renderVectorIcon(IconId::FolderPlus, th.inkMuted, 14));
     addProjectBtn_->setStyleSheet(iconBtnQss);
+    if (projectsDivider_) {
+        projectsDivider_->setStyleSheet(QString("background:%1; border:none;").arg(th.border.name()));
+    }
 
     const QString navQss = QString(
         "QPushButton { text-align:left; padding:0 10px; background:transparent; color:%1; border:none; border-radius:8px; font-size:12.5px; font-weight:500; }"
@@ -233,32 +291,48 @@ void SidebarPanel::rebuildProjectTree() {
     clearSidebarLayout(treeLay_);
     const auto& th = theme_;
 
-    for (const auto& proj : projects_) {
-        // Project Group Row
-        auto* projRow = new QWidget(treeBody_);
-        projRow->setStyleSheet("background: transparent;");
-        auto* pl = new QHBoxLayout(projRow);
-        pl->setContentsMargins(6, 4, 4, 2);
-        pl->setSpacing(6);
+    // Identify which project owns the currently active thread for subtle visual emphasis
+    QString activeProjectId;
+    for (const auto& t : threads_) {
+        if (t.id == activeThreadId_) {
+            activeProjectId = t.projectId;
+            break;
+        }
+    }
 
-        auto* ico = new QLabel(projRow);
-        ico->setFixedSize(14, 14);
-        ico->setPixmap(renderVectorPixmap(IconId::Folder, 14, th.inkMuted, 1.6));
-        pl->addWidget(ico);
+    for (size_t pi = 0; pi < projects_.size(); ++pi) {
+        const auto& proj = projects_[pi];
+        const bool isActiveProj = (!activeProjectId.isEmpty() && proj.id == activeProjectId);
+        const bool collapsed = collapsedProjectIds_.contains(proj.id);
 
-        auto* pName = new QPushButton(proj.name, projRow);
-        pName->setCursor(Qt::PointingHandCursor);
-        pName->setContextMenuPolicy(Qt::CustomContextMenu);
-        pName->setToolTip(proj.workspacePath.isEmpty() ? proj.name : QString("%1\n%2").arg(proj.name, proj.workspacePath));
-        pName->setStyleSheet(QString(
-            "QPushButton { text-align:left; background:transparent; border:none; color:%1; font-size:12px; font-weight:600; padding:2px 0; }"
-            "QPushButton:hover { color:%2; }"
-        ).arg(th.inkSecondary.name(), th.inkPrimary.name()));
-        connect(pName, &QWidget::customContextMenuRequested, this, [this, pName, pid = proj.id](const QPoint& pt) {
+        std::vector<const ThreadRecord*> projThreads;
+        for (const auto& thr : threads_) {
+            if (thr.projectId == proj.id) projThreads.push_back(&thr);
+        }
+
+        if (pi > 0) {
+            treeLay_->addSpacing(6);
+        }
+
+        // Level 1: Collapsible Project Header Row (chevron @ x=14px, right '+' aligned @ W-12px)
+        auto* projRow = new QFrame(treeBody_);
+        projRow->setObjectName("sidebarProjectRow");
+        projRow->setAttribute(Qt::WA_Hover, true);
+        projRow->setFixedHeight(30);
+        projRow->setContextMenuPolicy(Qt::CustomContextMenu);
+        projRow->setStyleSheet(QString(
+            "QFrame#sidebarProjectRow { background:transparent; border:none; border-radius:7px; }"
+            "QFrame#sidebarProjectRow:hover { background:%1; }"
+        ).arg(th.surfaceHover.name()));
+
+        auto openProjMenu = [this, projRow, pid = proj.id](const QPoint& globalPt) {
             CleanMenu m(theme_, this);
-            m.setMinCardWidth(168);
+            m.setMinCardWidth(172);
             QAction* nt = m.addAction(renderVectorIcon(IconId::Plus, theme_.inkSecondary, 14), "在此项目新建对话");
-            connect(nt, &QAction::triggered, this, [this, pid]() { emit newThreadRequested(pid); });
+            connect(nt, &QAction::triggered, this, [this, pid]() {
+                collapsedProjectIds_.remove(pid);
+                emit newThreadRequested(pid);
+            });
             QAction* ws = m.addAction(renderVectorIcon(IconId::Folder, theme_.inkSecondary, 14), "设置工作目录…");
             connect(ws, &QAction::triggered, this, [this, pid]() { emit projectWorkspaceChangeRequested(pid); });
             QAction* rn = m.addAction(renderVectorIcon(IconId::Sliders, theme_.inkSecondary, 14), "重命名项目…");
@@ -268,67 +342,168 @@ void SidebarPanel::rebuildProjectTree() {
                 QAction* dl = m.addAction(renderVectorIcon(IconId::Trash, theme_.inkSecondary, 14), "删除项目");
                 connect(dl, &QAction::triggered, this, [this, pid]() { emit projectDeleteRequested(pid); });
             }
-            m.execAtPoint(pName->mapToGlobal(pt));
+            m.execAtPoint(globalPt);
+        };
+        connect(projRow, &QWidget::customContextMenuRequested, this, [projRow, openProjMenu](const QPoint& pt) {
+            openProjMenu(projRow->mapToGlobal(pt));
         });
-        pl->addWidget(pName, 1);
+
+        auto* pl = new QHBoxLayout(projRow);
+        pl->setContentsMargins(6, 0, 4, 0);
+        pl->setSpacing(4);
+
+        // Full left clickable header button (toggles collapse/expand cleanly!)
+        auto* toggleBtn = new QPushButton(projRow);
+        toggleBtn->setCursor(Qt::PointingHandCursor);
+        toggleBtn->setContextMenuPolicy(Qt::CustomContextMenu);
+        toggleBtn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        toggleBtn->setStyleSheet("QPushButton { background:transparent; border:none; padding:0; }");
+        toggleBtn->setToolTip(proj.workspacePath.isEmpty()
+                                  ? QString("%1（点击展开/收起，右键管理项目）").arg(proj.name)
+                                  : QString("%1\n工作目录：%2\n（点击展开/收起，右键管理项目）").arg(proj.name, proj.workspacePath));
+        connect(toggleBtn, &QPushButton::clicked, this, [this, pid = proj.id]() {
+            if (collapsedProjectIds_.contains(pid)) collapsedProjectIds_.remove(pid);
+            else collapsedProjectIds_.insert(pid);
+            rebuildProjectTree();
+        });
+        connect(toggleBtn, &QWidget::customContextMenuRequested, this, [toggleBtn, openProjMenu](const QPoint& pt) {
+            openProjMenu(toggleBtn->mapToGlobal(pt));
+        });
+
+        auto* tl = new QHBoxLayout(toggleBtn);
+        tl->setContentsMargins(0, 0, 2, 0);
+        tl->setSpacing(5);
+
+        auto* chevLbl = new QLabel(toggleBtn);
+        chevLbl->setFixedSize(12, 12);
+        chevLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        chevLbl->setPixmap(renderVectorPixmap(collapsed ? IconId::ChevronRight : IconId::ChevronDown, 12, th.inkMuted, 1.7));
+        tl->addWidget(chevLbl);
+
+        auto* ico = new QLabel(toggleBtn);
+        ico->setFixedSize(14, 14);
+        ico->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        ico->setPixmap(renderVectorPixmap(IconId::Folder, 14, isActiveProj ? th.inkPrimary : th.inkSecondary, 1.65));
+        tl->addWidget(ico);
+
+        auto* nameLbl = new SidebarElidedLabel(proj.name, isActiveProj ? th.inkPrimary : th.inkSecondary, 12.5, true, toggleBtn);
+        tl->addWidget(nameLbl, 1);
+
+        if (!projThreads.empty()) {
+            auto* cntLbl = new QLabel(QString::number(projThreads.size()), toggleBtn);
+            cntLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+            cntLbl->setStyleSheet(QString(
+                "font-size:10px; font-weight:600; color:%1; background:transparent; padding:0 3px;"
+            ).arg(th.inkMuted.name()));
+            tl->addWidget(cntLbl);
+        }
+
+        pl->addWidget(toggleBtn, 1);
 
         auto* addT = new QPushButton(projRow);
         addT->setFixedSize(22, 22);
         addT->setCursor(Qt::PointingHandCursor);
-        addT->setToolTip("在该项目中新建对话");
+        addT->setToolTip(QString("在「%1」中新建对话").arg(proj.name));
         addT->setIcon(renderVectorIcon(IconId::Plus, th.inkMuted, 12));
-        addT->setStyleSheet(QString("QPushButton { background:transparent; border:none; border-radius:5px; } QPushButton:hover { background:%1; }").arg(th.surfaceHover.name()));
-        connect(addT, &QPushButton::clicked, this, [this, pid = proj.id]() { emit newThreadRequested(pid); });
+        addT->setStyleSheet(QString(
+            "QPushButton { background:transparent; border:none; border-radius:6px; padding:0; }"
+            "QPushButton:hover { background:%1; }"
+        ).arg(th.border.name()));
+        connect(addT, &QPushButton::clicked, this, [this, pid = proj.id]() {
+            collapsedProjectIds_.remove(pid);
+            emit newThreadRequested(pid);
+        });
         pl->addWidget(addT);
 
         treeLay_->addWidget(projRow);
 
-        // Nested Threads under this Project
-        for (const auto& thr : threads_) {
-            if (thr.projectId != proj.id) continue;
-            const bool active = (thr.id == activeThreadId_);
+        if (collapsed) continue;
 
-            auto* rowBtn = new QPushButton(treeBody_);
-            rowBtn->setFixedHeight(31);
-            rowBtn->setCursor(Qt::PointingHandCursor);
-            rowBtn->setContextMenuPolicy(Qt::CustomContextMenu);
-            rowBtn->setStyleSheet(QString(
-                "QPushButton { background:%1; border:none; border-radius:8px; padding:0; }"
-                "QPushButton:hover { background:%2; }"
-            ).arg(active ? th.surfaceHover.name() : QString("transparent"), th.surfaceHover.name()));
+        // Level 2: Strictly Indented Child Branch Container with Vertical Tree Guide Rail
+        auto* branchWrap = new QWidget(treeBody_);
+        branchWrap->setStyleSheet("background: transparent;");
+        auto* bwl = new QHBoxLayout(branchWrap);
+        // 19px left offset aligns the 1px guide line right under the project chevron/folder junction (x=27px)
+        bwl->setContentsMargins(19, 1, 0, 3);
+        bwl->setSpacing(0);
 
-            auto* rl = new QHBoxLayout(rowBtn);
-            rl->setContentsMargins(20, 0, 8, 0);
-            rl->setSpacing(6);
+        auto* guideRail = new QFrame(branchWrap);
+        guideRail->setFixedWidth(1);
+        guideRail->setStyleSheet(QString("background:%1; border:none;").arg(th.border.name()));
+        bwl->addWidget(guideRail);
 
-            auto* tLbl = new QLabel(rowBtn);
-            tLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-            const QFontMetrics fm(tLbl->font());
-            tLbl->setText(fm.elidedText(thr.title, Qt::ElideRight, 134));
-            tLbl->setStyleSheet(QString("font-size:12.5px; font-weight:%1; color:%2; background:transparent;")
-                                    .arg(active ? "600" : "400", active ? th.inkPrimary.name() : th.inkSecondary.name()));
-            rl->addWidget(tLbl, 1);
+        auto* childCol = new QVBoxLayout();
+        // Child thread pills start strictly to the right of the guide rail (x=35px — 21px deeper than parent!)
+        childCol->setContentsMargins(8, 1, 0, 1);
+        childCol->setSpacing(2);
 
-            auto* timeLbl = new QLabel(relativeTimeLabel(thr.updatedAt), rowBtn);
-            timeLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-            timeLbl->setStyleSheet(QString("font-size:10.5px; color:%1; background:transparent;").arg(th.inkMuted.name()));
-            rl->addWidget(timeLbl);
+        if (projThreads.empty()) {
+            auto* emptyBtn = new QPushButton("暂无对话 · 点击新建", branchWrap);
+            emptyBtn->setFixedHeight(26);
+            emptyBtn->setCursor(Qt::PointingHandCursor);
+            emptyBtn->setStyleSheet(QString(
+                "QPushButton { text-align:left; padding:0 8px; background:transparent; color:%1; border:none; border-radius:6px; font-size:11.5px; }"
+                "QPushButton:hover { background:%2; color:%3; }"
+            ).arg(th.inkMuted.name(), th.surfaceHover.name(), th.inkSecondary.name()));
+            connect(emptyBtn, &QPushButton::clicked, this, [this, pid = proj.id]() { emit newThreadRequested(pid); });
+            childCol->addWidget(emptyBtn);
+        } else {
+            for (const ThreadRecord* thrPtr : projThreads) {
+                const auto& thr = *thrPtr;
+                const bool active = (thr.id == activeThreadId_);
 
-            rowBtn->setToolTip(thr.title);
-            connect(rowBtn, &QPushButton::clicked, this, [this, id = thr.id]() { emit threadSelected(id); });
-            connect(rowBtn, &QWidget::customContextMenuRequested, this, [this, rowBtn, id = thr.id](const QPoint& pt) {
-                CleanMenu m(theme_, this);
-                m.setMinCardWidth(142);
-                QAction* rn = m.addAction("重命名对话…");
-                connect(rn, &QAction::triggered, this, [this, id]() { emit threadRenameRequested(id); });
-                if (threads_.size() > 1) {
-                    QAction* dl = m.addAction("删除对话");
-                    connect(dl, &QAction::triggered, this, [this, id]() { emit threadDeleteRequested(id); });
+                auto* rowBtn = new QPushButton(branchWrap);
+                rowBtn->setFixedHeight(30);
+                rowBtn->setCursor(Qt::PointingHandCursor);
+                rowBtn->setContextMenuPolicy(Qt::CustomContextMenu);
+                rowBtn->setStyleSheet(QString(
+                    "QPushButton { background:%1; border:none; border-radius:7px; padding:0; }"
+                    "QPushButton:hover { background:%2; }"
+                ).arg(active ? th.surfaceHover.name() : QString("transparent"), th.surfaceHover.name()));
+
+                auto* rl = new QHBoxLayout(rowBtn);
+                rl->setContentsMargins(8, 0, 8, 0);
+                rl->setSpacing(6);
+
+                if (active) {
+                    auto* dot = new QFrame(rowBtn);
+                    dot->setFixedSize(5, 5);
+                    dot->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+                    dot->setStyleSheet(QString("background:%1; border:none; border-radius:2px;").arg(th.inkPrimary.name()));
+                    rl->addWidget(dot, 0, Qt::AlignVCenter);
                 }
-                m.execAtPoint(rowBtn->mapToGlobal(pt));
-            });
-            treeLay_->addWidget(rowBtn);
+
+                auto* tLbl = new SidebarElidedLabel(thr.title,
+                                                    active ? th.inkPrimary : th.inkSecondary,
+                                                    12.0,
+                                                    active,
+                                                    rowBtn);
+                rl->addWidget(tLbl, 1);
+
+                auto* timeLbl = new QLabel(relativeTimeLabel(thr.updatedAt), rowBtn);
+                timeLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+                timeLbl->setStyleSheet(QString("font-size:10.5px; color:%1; background:transparent;").arg(th.inkMuted.name()));
+                rl->addWidget(timeLbl);
+
+                rowBtn->setToolTip(thr.title);
+                connect(rowBtn, &QPushButton::clicked, this, [this, id = thr.id]() { emit threadSelected(id); });
+                connect(rowBtn, &QWidget::customContextMenuRequested, this, [this, rowBtn, id = thr.id](const QPoint& pt) {
+                    CleanMenu m(theme_, this);
+                    m.setMinCardWidth(142);
+                    QAction* rn = m.addAction("重命名对话…");
+                    connect(rn, &QAction::triggered, this, [this, id]() { emit threadRenameRequested(id); });
+                    if (threads_.size() > 1) {
+                        QAction* dl = m.addAction("删除对话");
+                        connect(dl, &QAction::triggered, this, [this, id]() { emit threadDeleteRequested(id); });
+                    }
+                    m.execAtPoint(rowBtn->mapToGlobal(pt));
+                });
+                childCol->addWidget(rowBtn);
+            }
         }
+
+        bwl->addLayout(childCol, 1);
+        treeLay_->addWidget(branchWrap);
     }
 
     treeLay_->addStretch(1);

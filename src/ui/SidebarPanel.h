@@ -3,8 +3,10 @@
 #include "core/Models.h"
 #include "ui/Theme.h"
 
+#include <QFrame>
 #include <QLabel>
 #include <QPushButton>
+#include <QSet>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <vector>
@@ -54,6 +56,7 @@ private:
     std::vector<ProjectRecord> projects_;
     std::vector<ThreadRecord> threads_;
     QString activeThreadId_;
+    QSet<QString> collapsedProjectIds_;
     bool bridgeListening_ = false;
     int bridgePort_ = 47890;
 
@@ -68,6 +71,7 @@ private:
     QPushButton* engineBtn_ = nullptr;
     QString activeNavPage_ = "chat";
 
+    QFrame* projectsDivider_ = nullptr;
     QLabel* projectsHdrLbl_ = nullptr;
     QPushButton* addProjectBtn_ = nullptr;
     QWidget* treeBody_ = nullptr;
