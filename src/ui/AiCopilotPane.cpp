@@ -659,6 +659,12 @@ void AiCopilotPane::showInlineHumanGate(const HumanWaitPayload& payload) {
     scrollToBottom();
 }
 
+void AiCopilotPane::clearInlineHumanGate() {
+    if (!liveHumanGate_.has_value()) return;
+    liveHumanGate_.reset();
+    rebuildMessages();
+}
+
 void AiCopilotPane::finishLiveRun(const QString& status, const QString& finalDeliverable, const QString& error, const std::vector<StepRecord>& steps) {
     loopRunning_ = false;
     liveHumanGate_.reset();

@@ -51,6 +51,7 @@ public:
     void updateLiveStream(const QString& statusText, const QString& phase, const QString& previewText);
     void updateLivePlan(const QString& explanation, const std::vector<PlanStepItem>& items);
     void showInlineHumanGate(const HumanWaitPayload& payload);
+    void clearInlineHumanGate();
     void finishLiveRun(const QString& status, const QString& finalDeliverable, const QString& error, const std::vector<StepRecord>& steps);
 
     // Direct chat / Architect busy state

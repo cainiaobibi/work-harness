@@ -1,38 +1,31 @@
 #pragma once
 
-#include "core/AiArchitect.h"
-#include "core/Models.h"
-
 #include <QJsonObject>
 #include <QObject>
 #include <QTcpServer>
+#include <QTimer>
+#include <QUrlQuery>
 #include <functional>
 
 namespace af {
 
-// Ultra-lightweight localhost-only (127.0.0.1) HTTP/JSON bridge server.
-// Allows external AI assistants (Antigravity / Codex CLI / Claude Code) to inspect,
-// patch, auto-layout, audit, and trigger runs on the live desktop canvas in real time.
+// Ultra-lightweight localhost-only (127.0.0.1) async HTTP/JSON bridge server.
+// Exposes the full AgentFlowHarness desktop control plane to external AI assistants
+// (Antigravity / Codex CLI / Claude Code / MCP clients) in real time.
 class LocalBridgeServer : public QObject {
     Q_OBJECT
 public:
-    struct Handlers {
-        std::function<QJsonObject()> getHealth;
-        std::function<QJsonObject()> getWorkflow;
-        std::function<QJsonObject(const QJsonObject& body)> applyPatch;
-        std::function<QJsonObject()> runAudit;
-        std::function<QJsonObject()> getLatestRun;
-        std::function<QJsonObject(const QJsonObject& body)> triggerRun;
-        std::function<QJsonObject()> getActiveThread;
-        std::function<QJsonObject(const QString& threadId)> getThreadTurns;
-        std::function<QJsonObject(const QString& threadId)> getThreadContextState;
-        std::function<QJsonObject(const QString& threadId)> stopThread;
-    };
+    using RespondFn = std::function<void(int statusCode, const QJsonObject& payload)>;
+    using RouteHandler = std::function<void(const QString& method,
+                                            const QString& path,
+                                            const QUrlQuery& query,
+                                            const QJsonObject& body,
+                                            RespondFn respond)>;
 
     explicit LocalBridgeServer(QObject* parent = nullptr);
     ~LocalBridgeServer() override;
 
-    void setHandlers(Handlers handlers) { handlers_ = std::move(handlers); }
+    void setRouteHandler(RouteHandler handler) { routeHandler_ = std::move(handler); }
     bool start(quint16 port);
     void stop();
 
@@ -42,11 +35,12 @@ public:
 
 private:
     void onNewConnection();
-    void handleHttpRequest(QTcpSocket* sock, const QByteArray& rawRequest);
-    static void sendJsonResponse(QTcpSocket* sock, int statusCode, const QByteArray& statusText, const QJsonObject& payload);
+    void handleHttpRequest(QTcpSocket* sock, QTimer* guardTimer, const QByteArray& rawRequest);
+    static void sendJsonResponse(QTcpSocket* sock, int statusCode, const QJsonObject& payload);
+    static QByteArray statusReasonPhrase(int statusCode);
 
     QTcpServer* server_ = nullptr; // owned by this
-    Handlers handlers_;
+    RouteHandler routeHandler_;
     QString lastError_;
 };
 

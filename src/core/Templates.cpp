@@ -170,6 +170,7 @@ WorkflowRecord defaultAgentLoopBlueprint() {
     nSup.agentSlug = "sidecar-loop-supervisor";
     nSup.label = "旁侧监工";
     nSup.description = "零历史空转拦截";
+    nSup.zeroHistory = true;
     nSup.promptMode = "raw";
     nSup.blocks.clear();
     nSup.rawPrompt = "独立零历史旁侧监工：正常推进零干扰、不设死板轮数上限；仅当检测到连续超时/失败、命令骨架反复打转或每 15 轮进展巡检时介入，裁决放行（continue）、注入纠偏（steer）、转人工协同（ask_user）或终止空转（abort_spin）。";
@@ -189,9 +190,9 @@ WorkflowRecord defaultAgentLoopBlueprint() {
         {"w_da_brain_tools", "da_brain",      "dispatch", "da_tools",      "in", {"调用工具",       "", false, "", false, "", "", ""}},
         {"w_da_tools_gate",  "da_tools",      "fail",     "da_gate",       "in", {"L2 审批/提问",   "", false, "", false, "", "", ""}},
         {"w_da_gate_tools",  "da_gate",       "approve",  "da_tools",      "in", {"授权/回复继续",  "", false, "", false, "", "", ""}},
-        {"w_da_tools_sup",   "da_tools",      "pass",     "da_supervisor", "in", {"停滞/巡检信号",  "", false, "", false, "", "", ""}},
-        {"w_da_sup_brain",   "da_supervisor", "verdict",  "da_brain",      "in", {"监工纠偏",       "", false, "", false, "", "", ""}},
-        {"w_da_sup_gate",    "da_supervisor", "verdict",  "da_gate",       "in", {"空转拦截/求助",  "", false, "", false, "", "", ""}},
+        {"w_da_tools_sup",   "da_tools",      "pass",     "da_supervisor", "in", {"停滞/巡检信号",  "", false, "", true,  "", "", ""}},
+        {"w_da_sup_brain",   "da_supervisor", "verdict",  "da_brain",      "in", {"监工纠偏",       "", false, "", false, "", "rewrite_example", ""}},
+        {"w_da_sup_gate",    "da_supervisor", "verdict",  "da_gate",       "in", {"空转拦截/求助",  "", false, "", false, "", "rewrite_example", ""}},
         {"w_da_tools_ctx",   "da_tools",      "pass",     "da_ctx",        "in", {"结果入库·下轮",  "", false, "", false, "", "", ""}},
         {"w_da_brain_out",   "da_brain",      "pass",     "da_out",        "in", {"任务完成",       "", false, "", false, "", "", ""}},
     };

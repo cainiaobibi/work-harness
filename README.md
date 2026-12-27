@@ -28,7 +28,7 @@
 5. **企业级安全护栏与本地桥接**
    - **命令级 L0 / L1 / L2 安全分级**：L0 只读安全放行，L1 工作区读写按策略放行，L2 系统高危操作（UAC `-Verb RunAs`、`HKLM:` 注册表、`pnputil`/强刷驱动、`schtasks`、`fastboot flash/oem unlock`、`irm | iex` 等）强制每次人工审批且不可绕过。
    - **Windows DPAPI 静态加密**：`providers.api_key` 及搜索密钥通过 `CryptProtectData` 加密落盘，告别明文存储。
-   - **Local Bridge / MCP 桥接（`127.0.0.1:47890`）**：通过 [bridge/agentflow_bridge.py](bridge/agentflow_bridge.py) 支持外部 Agent 读写画布、静态体检、观测活跃线程轮次与上下文状态，并支持一键急停。
+   - **全功能 Local Bridge / MCP 控制面（`127.0.0.1:47890` · 31 项 MCP 工具）**：通过 [bridge/agentflow_bridge.py](bridge/agentflow_bridge.py) 强制 UTF-8（免疫 Windows GBK 崩溃）且强制绕过系统代理，完整暴露健康检查、UI 控制、全局设置、项目/线程管理、发送任务、响应 `ask_user`/L2 审批/监工卡点、紧急急停、无损轮次与残差压缩、项目记忆、画布 CRUD / Patch / 自动排版 / 导出插件、0-Token 审计与一键修复、工具库策略与工具直测、MCP 连接及模型 Provider 全能力。
 
 ---
 

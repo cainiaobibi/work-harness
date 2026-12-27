@@ -1,4 +1,5 @@
 #include "ui/MainWindow.h"
+#include "core/PluginExporter.h"
 #include "core/Templates.h"
 #include "core/ToolLibrary.h"
 #include "ui/CleanMenu.h"
@@ -24,6 +25,7 @@
 #include <QSet>
 #include <QShortcut>
 #include <QShowEvent>
+#include <QUrlQuery>
 #include <QVBoxLayout>
 
 #ifdef Q_OS_WIN
@@ -40,6 +42,7 @@ MainWindow::MainWindow(const QString& dataDir, QWidget* parent)
       storage_(std::make_unique<Storage>(QDir(dataDir).filePath("harness.db"))),
       llmClient_(new LlmClient(this)),
       defaultAgent_(new DefaultAgentEngine(llmClient_, storage_.get(), this)),
+      bridgeToolRunner_(new CodexToolRunner(llmClient_, storage_.get(), this)),
       engine_(new ExecutionEngine(storage_.get(), llmClient_, this)),
       architect_(new AiArchitect(storage_.get(), llmClient_, this)),
       bridge_(new LocalBridgeServer(this)) {
@@ -1959,10 +1962,12 @@ void MainWindow::executeWorkflowLoop(const QString& fullInput, const QString& pr
 
 void MainWindow::stopAllExecution() {
     ++directChatToken_;
+    pendingGatePayload_.reset();
     cleanupDirectCli();
     if (defaultAgent_->isRunning()) defaultAgent_->stop();
     if (engine_->isRunning()) engine_->stopRun();
     if (architect_->isBusy()) architect_->cancel();
+    threadPane_->clearInlineHumanGate();
     threadPane_->setArchitectBusy(false);
 }
 
@@ -2047,6 +2052,7 @@ void MainWindow::wireAllSignals() {
     connect(threadPane_, &AiCopilotPane::runTaskRequested, this, &MainWindow::handleUserTask);
     connect(threadPane_, &AiCopilotPane::stopExecutionRequested, this, &MainWindow::stopAllExecution);
     connect(threadPane_, &AiCopilotPane::humanDecisionSubmitted, this, [this](const HumanDecision& dec) {
+        pendingGatePayload_.reset();
         if (defaultAgent_->isWaitingApproval()) {
             defaultAgent_->submitApproval(dec.approved, dec.feedback);
         } else {
@@ -2111,6 +2117,7 @@ void MainWindow::wireAllSignals() {
         threadPane_->updateLivePlan(exp, items);
     });
     connect(defaultAgent_, &DefaultAgentEngine::approvalRequested, this, [this](const HumanWaitPayload& wp) {
+        pendingGatePayload_ = wp;
         threadPane_->showInlineHumanGate(wp);
     });
     connect(defaultAgent_, &DefaultAgentEngine::milestoneReached, this, [this](const QString& threadId, const QString& title, const QString& detail) {
@@ -2129,6 +2136,7 @@ void MainWindow::wireAllSignals() {
         }
     });
     connect(defaultAgent_, &DefaultAgentEngine::turnFinished, this, [this](const DefaultAgentFinishedPayload& res) {
+        pendingGatePayload_.reset();
         QJsonArray stepsMeta;
         for (const auto& s : res.toolSteps) {
             QJsonObject so{
@@ -2360,11 +2368,13 @@ void MainWindow::wireAllSignals() {
         threadPane_->updateLiveRunSteps(activeSteps_);
     });
     connect(engine_, &ExecutionEngine::humanWaitRequested, this, [this](const HumanWaitPayload& wp) {
+        pendingGatePayload_ = wp;
         updateCanvasRunVisuals(static_cast<int>(activeSteps_.size()) - 1, {}, 0, {}, wp.nodeId);
         workbench_->setActiveExecutionNode(wp.nodeId, wp.nodeLabel, "waiting_human", 0, "等待人工审批");
         threadPane_->showInlineHumanGate(wp);
     });
     connect(engine_, &ExecutionEngine::runFinished, this, [this](const QString& rid, const QString& status, const QString& err, const QJsonObject& finalOut) {
+        pendingGatePayload_.reset();
         QString deliverable = finalOut.value("deliverable").toString();
         if (deliverable.trimmed().isEmpty()) deliverable = finalOut.value("text").toString();
         if (deliverable.trimmed().isEmpty() && !activeSteps_.empty()) {
@@ -2404,162 +2414,1277 @@ void MainWindow::wireAllSignals() {
     });
 }
 
-// ==================== Local Bridge ====================
+// ==================== Local Bridge (Full-Surface MCP Control Plane) ====================
 
 void MainWindow::wireLocalBridge() {
-    LocalBridgeServer::Handlers h;
-    h.getHealth = [this]() -> QJsonObject {
-        return {
-            {"ok", true}, {"app", "AgentFlowHarness"}, {"version", "2.1.0"},
-            {"port", static_cast<int>(bridge_->port())},
-            {"projectName", activeProject_.name}, {"threadTitle", activeThread_.title},
-            {"canvasOpen", !workbench_->isHidden()},
-            {"workflowId", currentWorkflow_.id}, {"workflowName", currentWorkflow_.name},
-            {"nodeCount", workbench_->canvas()->nodeCount()}, {"wireCount", workbench_->canvas()->wireCount()}
+    bridge_->setRouteHandler([this](const QString& method,
+                                    const QString& path,
+                                    const QUrlQuery& query,
+                                    const QJsonObject& body,
+                                    LocalBridgeServer::RespondFn respond) {
+        auto resolveThreadId = [this](const QString& raw) -> QString {
+            const QString t = raw.trimmed();
+            return (t.isEmpty() || t == "active") ? activeThread_.id : t;
         };
-    };
-    h.getWorkflow = [this]() -> QJsonObject {
-        WorkflowRecord rec = currentWorkflow_;
-        rec.graph = workbench_->canvas()->exportGraph();
-        return {
-            {"ok", true}, {"selectedNodeId", selectedNodeId_},
-            {"workflow", QJsonObject{{"id", rec.id}, {"name", rec.name}, {"description", rec.description}, {"graph", rec.graph.toJson()}}}
-        };
-    };
-    h.applyPatch = [this](const QJsonObject& body) -> QJsonObject {
-        const GraphPatch patch = GraphPatch::fromJson(body, workbench_->canvas()->exportGraph());
-        if (!patch.hasGraphChanges() && patch.workflowName.trimmed().isEmpty()) return {{"ok", false}, {"error", "Empty patch"}};
-        setCanvasOpen(true);
-        applyPatchToCanvas(patch, true, selectedNodeId_);
-        const QString msg = patch.summary.isEmpty() ? QString("外部助手已更新工作流画布") : (QString("外部桥接：") + patch.summary);
-        threadPane_->appendSystemNotice(msg, "Ctrl+Z 可撤销。", true);
-        return {{"ok", true}, {"workflowName", currentWorkflow_.name}, {"nodeCount", workbench_->canvas()->nodeCount()}, {"wireCount", workbench_->canvas()->wireCount()}};
-    };
-    h.runAudit = [this]() -> QJsonObject {
-        QJsonObject out = AiArchitect::runStaticAudit(workbench_->canvas()->exportGraph()).toJson();
-        out.insert("ok", true);
-        return out;
-    };
-    h.getLatestRun = [this]() -> QJsonObject {
-        const auto runOpt = getLatestWorkflowRun();
-        if (!runOpt) return {{"ok", true}, {"hasRun", false}};
-        QJsonArray arr;
-        for (const auto& s : runOpt->steps) {
-            arr.append(QJsonObject{{"stepIndex", s.stepIndex}, {"nodeId", s.nodeId}, {"nodeLabel", s.nodeLabel}, {"iteration", s.iteration}, {"firewallLog", QJsonArray::fromStringList(s.firewallLog)}, {"rawOutput", s.rawOutput}});
+
+        // 1. Health & live desktop state
+        if (method == "GET" && path == "/api/health") {
+            const bool isDefRun = defaultAgent_ && defaultAgent_->isRunning();
+            const bool isWfRun = engine_ && engine_->isRunning();
+            QString viewName = "chat";
+            if (mainViewStack_) {
+                if (mainViewStack_->currentWidget() == agentStore_) viewName = "agent_store";
+                else if (mainViewStack_->currentWidget() == toolLibrary_) viewName = "tool_library";
+            }
+            const bool wbVisible = workbench_ && !workbench_->isHidden();
+            const bool filesOpen = wbVisible && workbench_->mode() == WorkbenchPane::Mode::Files;
+            const bool canvasOpen = wbVisible && workbench_->mode() == WorkbenchPane::Mode::Canvas;
+            respond(200, {
+                {"ok", true}, {"app", "AgentFlowHarness"}, {"version", "2.2.0"},
+                {"port", static_cast<int>(bridge_->port())},
+                {"darkMode", theme_.dark},
+                {"activeView", viewName},
+                {"canvasOpen", canvasOpen},
+                {"filesOpen", filesOpen},
+                {"openFilePath", (workbench_ && workbench_->fileViewer()) ? workbench_->fileViewer()->currentFilePath() : QString()},
+                {"projectId", activeProject_.id}, {"projectName", activeProject_.name},
+                {"workspacePath", resolveEffectiveWorkspace()},
+                {"threadId", activeThread_.id}, {"threadTitle", activeThread_.title},
+                {"threadWorkflowId", activeThread_.workflowId}, {"runMode", activeThread_.runMode},
+                {"workflowId", currentWorkflow_.id}, {"workflowName", currentWorkflow_.name},
+                {"nodeCount", workbench_->canvas()->nodeCount()}, {"wireCount", workbench_->canvas()->wireCount()},
+                {"running", isDefRun || isWfRun},
+                {"engine", isDefRun ? "default_agent" : (isWfRun ? "workflow" : "idle")},
+                {"waitingApproval", pendingGatePayload_.has_value() || (defaultAgent_ && defaultAgent_->isWaitingApproval())},
+                {"enableSupervisor", enableSupervisor_},
+                {"memorySummary", currentMemorySummary()}
+            });
+            return;
         }
-        return {{"ok", true}, {"hasRun", true}, {"run", QJsonObject{{"id", runOpt->id}, {"status", runOpt->status}, {"steps", arr}}}};
-    };
-    h.triggerRun = [this](const QJsonObject& body) -> QJsonObject {
-        if (engine_->isRunning()) return {{"ok", false}, {"error", "Already running"}};
-        const QString inp = body.value("input").toString("外部触发执行任务");
-        if (activeThread_.workflowId.isEmpty() && !currentWorkflow_.id.isEmpty()) {
-            activeThread_.workflowId = currentWorkflow_.id;
-            storage_->saveThread(activeThread_);
+
+        // 2. UI Control (theme, canvas, file viewer, open file, switch view, select node)
+        if (method == "POST" && path == "/api/ui") {
+            if (body.contains("darkMode")) setDarkMode(body.value("darkMode").toBool());
+            if (body.contains("view")) {
+                const QString v = body.value("view").toString().trimmed().toLower();
+                if (v == "agent_store") { setToolLibraryOpen(false); setAgentStoreOpen(true); }
+                else if (v == "tool_library") { setAgentStoreOpen(false); setToolLibraryOpen(true); }
+                else if (v == "chat") { setAgentStoreOpen(false); setToolLibraryOpen(false); }
+            }
+            if (body.contains("canvasOpen")) setCanvasOpen(body.value("canvasOpen").toBool());
+            if (body.contains("filesOpen")) setFilesOpen(body.value("filesOpen").toBool());
+            if (body.contains("openFile")) {
+                const QString fp = body.value("openFile").toString().trimmed();
+                const int line = body.value("line").toInt(0);
+                if (!fp.isEmpty()) openFileInRightPane(fp, line);
+            }
+            if (body.contains("selectNode")) {
+                const QString nid = body.value("selectNode").toString().trimmed();
+                if (!nid.isEmpty()) {
+                    setCanvasOpen(true);
+                    inspectNodeById(nid);
+                }
+            }
+            respond(200, {
+                {"ok", true},
+                {"darkMode", theme_.dark},
+                {"canvasOpen", workbench_ && !workbench_->isHidden() && workbench_->mode() == WorkbenchPane::Mode::Canvas},
+                {"filesOpen", workbench_ && !workbench_->isHidden() && workbench_->mode() == WorkbenchPane::Mode::Files},
+                {"selectedNodeId", selectedNodeId_}
+            });
+            return;
+        }
+
+        // 3. Settings (read / update — secrets are NEVER returned in plaintext)
+        if (method == "GET" && path == "/api/settings") {
+            respond(200, {
+                {"ok", true},
+                {"approvalPolicy", toolApprovalPolicy_},
+                {"contextWindowTokens", contextWindowTokens_},
+                {"maxToolRounds", maxToolRounds_},
+                {"enableSupervisor", enableSupervisor_},
+                {"darkMode", theme_.dark},
+                {"aiDriver", aiConfig_.driver},
+                {"providerId", aiConfig_.providerId},
+                {"modelOverride", aiConfig_.modelOverride},
+                {"cliCommand", aiConfig_.cliCommand},
+                {"bridgeEnabled", aiConfig_.bridgeEnabled},
+                {"bridgePort", aiConfig_.bridgePort},
+                {"webProxyUrl", storage_->getSetting("web_proxy_url")},
+                {"webSearchSearxngUrl", storage_->getSetting("web_search_searxng_url")},
+                {"hasTavilyKey", !storage_->getSecretSetting("web_search_tavily_key").isEmpty()},
+                {"hasSerperKey", !storage_->getSecretSetting("web_search_serper_key").isEmpty()},
+                {"hasBraveKey", !storage_->getSecretSetting("web_search_brave_key").isEmpty()}
+            });
+            return;
+        }
+        if (method == "POST" && path == "/api/settings") {
+            if (body.contains("approvalPolicy")) {
+                const QString p = body.value("approvalPolicy").toString().trimmed();
+                if (p == "auto" || p == "ask" || p == "readonly") toolApprovalPolicy_ = p;
+            }
+            if (body.contains("contextWindowTokens")) {
+                contextWindowTokens_ = qBound(8192, body.value("contextWindowTokens").toInt(contextWindowTokens_), 1000000);
+            }
+            if (body.contains("maxToolRounds")) {
+                maxToolRounds_ = qBound(0, body.value("maxToolRounds").toInt(maxToolRounds_), 10000);
+            }
+            if (body.contains("enableSupervisor")) {
+                enableSupervisor_ = body.value("enableSupervisor").toBool(enableSupervisor_);
+            }
+            if (body.contains("darkMode")) {
+                setDarkMode(body.value("darkMode").toBool(theme_.dark));
+            }
+            bool aiCfgChanged = false;
+            if (body.contains("aiDriver")) {
+                const QString d = body.value("aiDriver").toString().trimmed();
+                if (d == "api" || d == "cli") { aiConfig_.driver = d; aiCfgChanged = true; }
+            }
+            if (body.contains("providerId")) { aiConfig_.providerId = body.value("providerId").toString().trimmed(); aiCfgChanged = true; }
+            if (body.contains("modelOverride")) { aiConfig_.modelOverride = body.value("modelOverride").toString().trimmed(); aiCfgChanged = true; }
+            if (body.contains("cliCommand")) { aiConfig_.cliCommand = body.value("cliCommand").toString().trimmed(); aiCfgChanged = true; }
+            if (aiCfgChanged) aiConfig_.save(*storage_);
+            if (body.contains("webProxyUrl")) storage_->setSetting("web_proxy_url", body.value("webProxyUrl").toString().trimmed());
+            if (body.contains("webSearchSearxngUrl")) storage_->setSetting("web_search_searxng_url", body.value("webSearchSearxngUrl").toString().trimmed());
+            if (body.contains("webSearchTavilyKey")) storage_->setSecretSetting("web_search_tavily_key", body.value("webSearchTavilyKey").toString().trimmed());
+            if (body.contains("webSearchSerperKey")) storage_->setSecretSetting("web_search_serper_key", body.value("webSearchSerperKey").toString().trimmed());
+            if (body.contains("webSearchBraveKey")) storage_->setSecretSetting("web_search_brave_key", body.value("webSearchBraveKey").toString().trimmed());
+            saveDefaultAgentSettings();
             syncSummaries();
-        }
-        setCanvasOpen(true);
-        threadPane_->appendUserMessage(inp);
-        handleUserTask(inp, {});
-        return {{"ok", true}, {"status", "started"}};
-    };
-    h.getActiveThread = [this]() -> QJsonObject {
-        const bool isDefaultRunning = defaultAgent_ && defaultAgent_->isRunning();
-        const bool isWfRunning = engine_ && engine_->isRunning();
-        const auto& tel = defaultAgent_->lastTelemetry();
-        QJsonArray recent;
-        const auto& steps = isDefaultRunning ? defaultAgent_->activeToolSteps() : activeSteps_;
-        const size_t start = (steps.size() > 10) ? (steps.size() - 10) : 0;
-        for (size_t i = start; i < steps.size(); ++i) {
-            const auto& s = steps[i];
-            recent.append(QJsonObject{
-                {"stepIndex", s.stepIndex},
-                {"iteration", s.iteration},
-                {"status", s.status},
-                {"durationMs", s.durationMs},
-                {"label", s.nodeLabel},
-                {"outputPreview", s.rawOutput.left(240)}
+            respond(200, {
+                {"ok", true},
+                {"approvalPolicy", toolApprovalPolicy_},
+                {"contextWindowTokens", contextWindowTokens_},
+                {"maxToolRounds", maxToolRounds_},
+                {"enableSupervisor", enableSupervisor_}
             });
+            return;
         }
-        return {
-            {"ok", true},
-            {"running", isDefaultRunning || isWfRunning},
-            {"engine", isDefaultRunning ? "default_agent" : (isWfRunning ? "workflow" : "idle")},
-            {"waitingApproval", defaultAgent_ && defaultAgent_->isWaitingApproval()},
-            {"enableSupervisor", enableSupervisor_},
-            {"roundCount", isDefaultRunning ? defaultAgent_->currentRoundCount() : 0},
-            {"elapsedSeconds", isDefaultRunning ? static_cast<qint64>(defaultAgent_->elapsedSeconds()) : 0},
-            {"toolStepCount", static_cast<int>(steps.size())},
-            {"workspacePath", resolveEffectiveWorkspace()},
-            {"thread", QJsonObject{
-                {"id", activeThread_.id},
-                {"projectId", activeThread_.projectId},
-                {"title", activeThread_.title},
-                {"workflowId", activeThread_.workflowId},
-                {"runMode", activeThread_.runMode}
-            }},
-            {"telemetry", QJsonObject{
-                {"estimatedTokens", tel.estimatedTokens},
-                {"windowBudgetTokens", tel.windowBudgetTokens},
-                {"usageRatio", tel.usageRatio},
-                {"graphNodeCount", tel.graphNodeCount},
-                {"compactedThroughTurn", tel.compactedThroughTurn},
-                {"compactionCount", tel.compactionCount}
-            }},
-            {"recentSteps", recent}
-        };
-    };
-    h.getThreadTurns = [this](const QString& threadId) -> QJsonObject {
-        const QString tid = (threadId.isEmpty() || threadId == "active") ? activeThread_.id : threadId;
-        const auto turns = storage_->listContextTurns(tid);
-        QJsonArray arr;
-        for (const auto& t : turns) {
-            arr.append(QJsonObject{
-                {"turnNo", t.turnNo},
-                {"folded", t.folded},
-                {"foldNote", t.foldNote},
-                {"rawChars", t.rawChars},
-                {"createdAt", t.createdAt},
-                {"payload", t.rawJson}
+
+        // 4. Projects CRUD
+        if (method == "GET" && path == "/api/projects") {
+            QJsonArray arr;
+            for (const auto& p : storage_->listProjects()) {
+                arr.append(QJsonObject{
+                    {"id", p.id}, {"name", p.name}, {"workspacePath", p.workspacePath},
+                    {"active", p.id == activeProject_.id},
+                    {"createdAt", p.createdAt}, {"updatedAt", p.updatedAt}
+                });
+            }
+            respond(200, {{"ok", true}, {"activeProjectId", activeProject_.id}, {"effectiveWorkspace", resolveEffectiveWorkspace()}, {"projects", arr}});
+            return;
+        }
+        if (method == "POST" && path == "/api/projects") {
+            const QString act = body.value("action").toString().trimmed().toLower();
+            if (act == "create") {
+                const QString name = body.value("name").toString().trimmed();
+                if (name.isEmpty()) { respond(400, {{"ok", false}, {"error", "name is required"}}); return; }
+                ProjectRecord p;
+                p.id = generateId("proj");
+                p.name = name;
+                const QString ws = body.value("workspacePath").toString().trimmed();
+                p.workspacePath = ws.isEmpty() ? QString() : QDir::cleanPath(ws);
+                p = storage_->saveProject(p);
+                if (body.value("switchTo").toBool(false)) createNewThread(p.id);
+                else refreshSidebar();
+                respond(200, {{"ok", true}, {"project", QJsonObject{{"id", p.id}, {"name", p.name}, {"workspacePath", p.workspacePath}}}});
+                return;
+            }
+            if (act == "rename" || act == "set_workspace") {
+                const QString pid = body.value("id").toString(activeProject_.id).trimmed();
+                for (auto p : storage_->listProjects()) {
+                    if (p.id != pid) continue;
+                    if (act == "rename") {
+                        const QString name = body.value("name").toString().trimmed();
+                        if (name.isEmpty()) { respond(400, {{"ok", false}, {"error", "name is required"}}); return; }
+                        p.name = name;
+                    } else {
+                        const QString ws = body.value("workspacePath").toString().trimmed();
+                        if (ws.isEmpty() || !QFileInfo::exists(ws) || !QFileInfo(ws).isDir()) {
+                            respond(400, {{"ok", false}, {"error", "workspacePath must be an existing directory"}});
+                            return;
+                        }
+                        p.workspacePath = QDir::cleanPath(ws);
+                    }
+                    p = storage_->saveProject(p);
+                    if (p.id == activeProject_.id) {
+                        activeProject_ = p;
+                        const QString effWs = resolveEffectiveWorkspace();
+                        threadPane_->setTempDirForClipboard(QDir(effWs).filePath(".agentflow_tmp"));
+                        if (workbench_ && workbench_->fileViewer()) workbench_->fileViewer()->setWorkspaceRoot(effWs);
+                        updateThreadBreadcrumb();
+                    }
+                    refreshSidebar();
+                    syncSummaries();
+                    respond(200, {{"ok", true}, {"project", QJsonObject{{"id", p.id}, {"name", p.name}, {"workspacePath", p.workspacePath}}}});
+                    return;
+                }
+                respond(404, {{"ok", false}, {"error", QString("Project not found: %1").arg(pid)}});
+                return;
+            }
+            if (act == "delete") {
+                const QString pid = body.value("id").toString().trimmed();
+                if (pid.isEmpty()) { respond(400, {{"ok", false}, {"error", "id is required"}}); return; }
+                const bool deleted = storage_->deleteProject(pid);
+                ensureDefaultProjectAndThread();
+                refreshSidebar();
+                respond(deleted ? 200 : 404, {{"ok", deleted}, {"deletedId", pid}});
+                return;
+            }
+            respond(400, {{"ok", false}, {"error", "action must be create|rename|set_workspace|delete"}});
+            return;
+        }
+
+        // 5. Threads CRUD & Lifecycle
+        if (method == "GET" && path == "/api/threads") {
+            const QString pid = query.queryItemValue("projectId").trimmed();
+            QJsonArray arr;
+            for (const auto& t : storage_->listThreads(pid)) {
+                arr.append(QJsonObject{
+                    {"id", t.id}, {"projectId", t.projectId}, {"title", t.title},
+                    {"workflowId", t.workflowId}, {"runMode", t.runMode},
+                    {"active", t.id == activeThread_.id},
+                    {"createdAt", t.createdAt}, {"updatedAt", t.updatedAt}
+                });
+            }
+            respond(200, {{"ok", true}, {"activeThreadId", activeThread_.id}, {"threads", arr}});
+            return;
+        }
+        if (method == "POST" && path == "/api/threads") {
+            const QString act = body.value("action").toString().trimmed().toLower();
+            if (act == "create") {
+                const QString pid = body.value("projectId").toString(activeProject_.id).trimmed();
+                const QString wfId = body.value("workflowId").toString().trimmed();
+                const QString title = body.value("title").toString("新对话").trimmed();
+                const QString runMode = body.value("runMode").toString("sandbox").trimmed();
+                ThreadRecord tr;
+                tr.id = generateId("thr");
+                tr.projectId = pid.isEmpty() ? activeProject_.id : pid;
+                tr.title = title.isEmpty() ? QString("新对话") : title;
+                tr.workflowId = (wfId == "builtin_default_agent") ? QString() : wfId;
+                tr.runMode = runMode.isEmpty() ? QString("sandbox") : runMode;
+                tr = storage_->saveThread(tr);
+                if (body.value("switchTo").toBool(true)) loadThread(tr.id);
+                else refreshSidebar();
+                respond(200, {{"ok", true}, {"thread", QJsonObject{
+                    {"id", tr.id}, {"projectId", tr.projectId}, {"title", tr.title},
+                    {"workflowId", tr.workflowId}, {"runMode", tr.runMode}
+                }}});
+                return;
+            }
+            const QString tid = resolveThreadId(body.value("id").toString());
+            if (act == "switch") {
+                if (!storage_->getThread(tid).has_value()) { respond(404, {{"ok", false}, {"error", "Thread not found"}}); return; }
+                setAgentStoreOpen(false);
+                setToolLibraryOpen(false);
+                loadThread(tid);
+                respond(200, {{"ok", true}, {"activeThreadId", activeThread_.id}, {"title", activeThread_.title}});
+                return;
+            }
+            if (act == "rename" || act == "set_agent" || act == "set_run_mode") {
+                auto opt = storage_->getThread(tid);
+                if (!opt) { respond(404, {{"ok", false}, {"error", "Thread not found"}}); return; }
+                ThreadRecord r = *opt;
+                if (act == "rename") {
+                    const QString next = body.value("title").toString().trimmed();
+                    if (next.isEmpty()) { respond(400, {{"ok", false}, {"error", "title is required"}}); return; }
+                    r.title = next;
+                } else if (act == "set_agent") {
+                    const QString wfId = body.value("workflowId").toString().trimmed();
+                    r.workflowId = (wfId == "builtin_default_agent") ? QString() : wfId;
+                } else if (act == "set_run_mode") {
+                    const QString rm = body.value("runMode").toString().trimmed().toLower();
+                    if (rm != "sandbox" && rm != "local" && rm != "live" && rm != "dry_run") {
+                        respond(400, {{"ok", false}, {"error", "runMode must be sandbox|local|dry_run"}});
+                        return;
+                    }
+                    r.runMode = (rm == "live") ? QString("local") : rm;
+                }
+                r = storage_->saveThread(r);
+                if (r.id == activeThread_.id) {
+                    activeThread_ = r;
+                    if (act == "set_agent") {
+                        if (r.workflowId.isEmpty()) loadDefaultAgentCanvas();
+                        else loadWorkflow(r.workflowId);
+                    }
+                    updateThreadBreadcrumb();
+                    syncSummaries();
+                }
+                refreshSidebar();
+                respond(200, {{"ok", true}, {"thread", QJsonObject{
+                    {"id", r.id}, {"title", r.title}, {"workflowId", r.workflowId}, {"runMode", r.runMode}
+                }}});
+                return;
+            }
+            if (act == "clear_messages") {
+                storage_->clearThreadMessages(tid);
+                if (tid == activeThread_.id) {
+                    threadPane_->loadThreadMessages({});
+                    if (clearThreadBtn_) clearThreadBtn_->setVisible(false);
+                }
+                respond(200, {{"ok", true}, {"clearedThreadId", tid}});
+                return;
+            }
+            if (act == "delete") {
+                storage_->deleteThread(tid);
+                const auto rest = storage_->listThreads();
+                if (rest.empty()) ensureDefaultProjectAndThread();
+                else if (tid == activeThread_.id) loadThread(rest.front().id);
+                else refreshSidebar();
+                respond(200, {{"ok", true}, {"deletedThreadId", tid}, {"activeThreadId", activeThread_.id}});
+                return;
+            }
+            respond(400, {{"ok", false}, {"error", "action must be create|switch|rename|set_agent|set_run_mode|clear_messages|delete"}});
+            return;
+        }
+
+        // 6. Active Thread Telemetry + Pending Human Gate
+        if (method == "GET" && path == "/api/threads/active") {
+            const bool isDefRun = defaultAgent_ && defaultAgent_->isRunning();
+            const bool isWfRun = engine_ && engine_->isRunning();
+            const auto& tel = defaultAgent_->lastTelemetry();
+            QJsonArray recent;
+            const auto& steps = isDefRun ? defaultAgent_->activeToolSteps() : activeSteps_;
+            const size_t start = (steps.size() > 15) ? (steps.size() - 15) : 0;
+            for (size_t i = start; i < steps.size(); ++i) {
+                const auto& s = steps[i];
+                recent.append(QJsonObject{
+                    {"stepIndex", s.stepIndex}, {"iteration", s.iteration},
+                    {"status", s.status}, {"durationMs", s.durationMs},
+                    {"label", s.nodeLabel}, {"routedPort", s.routedPort},
+                    {"outputPreview", s.rawOutput.left(320)}
+                });
+            }
+            QJsonObject gateObj;
+            if (pendingGatePayload_.has_value()) {
+                gateObj = QJsonObject{
+                    {"kind", pendingGatePayload_->kind},
+                    {"nodeId", pendingGatePayload_->nodeId},
+                    {"nodeLabel", pendingGatePayload_->nodeLabel},
+                    {"prompt", pendingGatePayload_->prompt},
+                    {"preview", pendingGatePayload_->preview},
+                    {"options", QJsonArray::fromStringList(pendingGatePayload_->options)}
+                };
+            }
+            respond(200, {
+                {"ok", true},
+                {"running", isDefRun || isWfRun},
+                {"engine", isDefRun ? "default_agent" : (isWfRun ? "workflow" : "idle")},
+                {"waitingApproval", pendingGatePayload_.has_value() || (defaultAgent_ && defaultAgent_->isWaitingApproval())},
+                {"pendingGate", gateObj},
+                {"enableSupervisor", enableSupervisor_},
+                {"roundCount", isDefRun ? defaultAgent_->currentRoundCount() : 0},
+                {"elapsedSeconds", isDefRun ? static_cast<qint64>(defaultAgent_->elapsedSeconds()) : 0},
+                {"toolStepCount", static_cast<int>(steps.size())},
+                {"workspacePath", resolveEffectiveWorkspace()},
+                {"thread", QJsonObject{
+                    {"id", activeThread_.id}, {"projectId", activeThread_.projectId},
+                    {"title", activeThread_.title}, {"workflowId", activeThread_.workflowId},
+                    {"runMode", activeThread_.runMode}
+                }},
+                {"telemetry", QJsonObject{
+                    {"estimatedTokens", tel.estimatedTokens},
+                    {"windowBudgetTokens", tel.windowBudgetTokens},
+                    {"usageRatio", tel.usageRatio},
+                    {"graphNodeCount", tel.graphNodeCount},
+                    {"compactedThroughTurn", tel.compactedThroughTurn},
+                    {"compactionCount", tel.compactionCount}
+                }},
+                {"recentSteps", recent}
             });
+            return;
         }
-        return {{"ok", true}, {"threadId", tid}, {"turnCount", arr.size()}, {"turns", arr}};
-    };
-    h.getThreadContextState = [this](const QString& threadId) -> QJsonObject {
-        const QString tid = (threadId.isEmpty() || threadId == "active") ? activeThread_.id : threadId;
-        const auto stOpt = storage_->getContextState(tid);
-        QString projId = activeProject_.id;
-        if (const auto thrOpt = storage_->getThread(tid)) projId = thrOpt->projectId;
-        QJsonArray mems;
-        for (const auto& m : storage_->listProjectMemories(projId)) {
-            mems.append(QJsonObject{
-                {"id", m.id}, {"category", m.category}, {"content", m.content},
-                {"pinned", m.pinned}, {"updatedAt", m.updatedAt}
+
+        // 7. Thread-Scoped Endpoints: /api/threads/<id>/(messages|send|gate|stop|turns|context-state|compact)
+        if (path.startsWith("/api/threads/")) {
+            const QString tail = path.mid(QString("/api/threads/").size());
+            const QStringList segs = tail.split('/', Qt::SkipEmptyParts);
+            if (segs.size() == 2) {
+                const QString rawId = QUrl::fromPercentEncoding(segs[0].toUtf8());
+                const QString tid = resolveThreadId(rawId);
+                const QString sub = segs[1];
+
+                if (method == "GET" && sub == "messages") {
+                    const auto allMsgs = storage_->listThreadMessages(tid);
+                    bool limOk = false;
+                    const int parsedLim = query.queryItemValue("limit").toInt(&limOk);
+                    const int limit = limOk ? qBound(1, parsedLim, 500) : 100;
+                    const size_t start = (allMsgs.size() > static_cast<size_t>(limit)) ? (allMsgs.size() - static_cast<size_t>(limit)) : 0;
+                    QJsonArray arr;
+                    for (size_t i = start; i < allMsgs.size(); ++i) {
+                        const auto& m = allMsgs[i];
+                        arr.append(QJsonObject{
+                            {"id", m.id}, {"role", m.role}, {"kind", m.kind},
+                            {"content", m.content}, {"meta", m.meta}, {"createdAt", m.createdAt}
+                        });
+                    }
+                    respond(200, {{"ok", true}, {"threadId", tid}, {"totalCount", static_cast<int>(allMsgs.size())}, {"messages", arr}});
+                    return;
+                }
+
+                if (method == "POST" && sub == "send") {
+                    const QString text = body.value("text").toString().trimmed();
+                    if (text.isEmpty()) { respond(400, {{"ok", false}, {"error", "text is required"}}); return; }
+                    if (tid != activeThread_.id) {
+                        if (!storage_->getThread(tid).has_value()) { respond(404, {{"ok", false}, {"error", "Thread not found"}}); return; }
+                        loadThread(tid);
+                    }
+                    if (body.contains("runMode")) {
+                        const QString rm = body.value("runMode").toString().trimmed().toLower();
+                        if (rm == "sandbox" || rm == "local" || rm == "live" || rm == "dry_run") {
+                            activeThread_.runMode = (rm == "live") ? QString("local") : rm;
+                            storage_->saveThread(activeThread_);
+                            syncSummaries();
+                        }
+                    }
+                    std::vector<ComposerContextItem> items;
+                    QStringList attachedTags;
+                    for (const auto& fv : body.value("attachedFiles").toArray()) {
+                        const QString fp = QDir::cleanPath(fv.toString().trimmed());
+                        if (!fp.isEmpty()) {
+                            items.push_back(ComposerContextItem{"file", QFileInfo(fp).fileName(), fp, "MCP 附加"});
+                            attachedTags << QFileInfo(fp).fileName();
+                        }
+                    }
+                    for (const auto& iv : body.value("contextItems").toArray()) {
+                        const QJsonObject io = iv.toObject();
+                        ComposerContextItem ci;
+                        ci.kind = io.value("kind").toString("file");
+                        ci.value = io.value("value").toString();
+                        ci.label = io.value("label").toString(QFileInfo(ci.value).fileName());
+                        ci.extra = io.value("extra").toString("MCP 附加");
+                        if (!ci.value.isEmpty()) {
+                            items.push_back(ci);
+                            attachedTags << ci.label;
+                        }
+                    }
+                    setAgentStoreOpen(false);
+                    setToolLibraryOpen(false);
+                    threadPane_->appendUserMessage(text, attachedTags);
+                    handleUserTask(text, items);
+                    respond(200, {
+                        {"ok", true}, {"status", "started"},
+                        {"threadId", activeThread_.id},
+                        {"engine", activeThread_.workflowId.isEmpty() ? "default_agent" : "workflow"},
+                        {"workflowId", activeThread_.workflowId},
+                        {"runMode", activeThread_.runMode}
+                    });
+                    return;
+                }
+
+                if (method == "POST" && sub == "gate") {
+                    const bool approved = body.value("approved").toBool(true);
+                    const QString feedback = body.value("feedback").toString();
+                    const QString editedText = body.value("editedText").toString();
+                    if (defaultAgent_->isWaitingApproval()) {
+                        pendingGatePayload_.reset();
+                        threadPane_->clearInlineHumanGate();
+                        defaultAgent_->submitApproval(approved, feedback);
+                        respond(200, {{"ok", true}, {"engine", "default_agent"}, {"approved", approved}, {"feedback", feedback}});
+                        return;
+                    }
+                    if (engine_->isRunning() && pendingGatePayload_.has_value()) {
+                        pendingGatePayload_.reset();
+                        threadPane_->clearInlineHumanGate();
+                        engine_->submitHumanDecision(HumanDecision{approved, feedback, editedText});
+                        respond(200, {{"ok", true}, {"engine", "workflow"}, {"approved", approved}, {"feedback", feedback}});
+                        return;
+                    }
+                    respond(409, {{"ok", false}, {"error", "No pending approval / ask_user / supervisor gate right now"}});
+                    return;
+                }
+
+                if (method == "POST" && sub == "stop") {
+                    const bool wasRunning = (defaultAgent_ && defaultAgent_->isRunning()) || (engine_ && engine_->isRunning()) || (architect_ && architect_->isBusy());
+                    if (tid == activeThread_.id || (defaultAgent_ && defaultAgent_->activeThreadId() == tid) || rawId == "active") {
+                        stopAllExecution();
+                        respond(200, {{"ok", true}, {"threadId", tid}, {"stopped", wasRunning}});
+                        return;
+                    }
+                    respond(400, {{"ok", false}, {"error", QString("Thread '%1' is not the active running thread").arg(tid)}});
+                    return;
+                }
+
+                if (method == "GET" && sub == "turns") {
+                    if (query.hasQueryItem("turnNo")) {
+                        const int tno = query.queryItemValue("turnNo").toInt();
+                        const auto tOpt = storage_->getContextTurn(tid, tno);
+                        if (!tOpt) { respond(404, {{"ok", false}, {"error", QString("Turn #%1 not found").arg(tno)}}); return; }
+                        respond(200, {{"ok", true}, {"threadId", tid}, {"turn", QJsonObject{
+                            {"turnNo", tOpt->turnNo}, {"folded", tOpt->folded}, {"foldNote", tOpt->foldNote},
+                            {"rawChars", tOpt->rawChars}, {"createdAt", tOpt->createdAt}, {"payload", tOpt->rawJson}
+                        }}});
+                        return;
+                    }
+                    const auto turns = storage_->listContextTurns(tid);
+                    QJsonArray arr;
+                    for (const auto& t : turns) {
+                        arr.append(QJsonObject{
+                            {"turnNo", t.turnNo}, {"folded", t.folded}, {"foldNote", t.foldNote},
+                            {"rawChars", t.rawChars}, {"createdAt", t.createdAt}, {"payload", t.rawJson}
+                        });
+                    }
+                    respond(200, {{"ok", true}, {"threadId", tid}, {"turnCount", arr.size()}, {"turns", arr}});
+                    return;
+                }
+
+                if (method == "GET" && sub == "context-state") {
+                    const auto stOpt = storage_->getContextState(tid);
+                    QString projId = activeProject_.id;
+                    if (const auto thrOpt = storage_->getThread(tid)) projId = thrOpt->projectId;
+                    QJsonArray mems;
+                    for (const auto& m : storage_->listProjectMemories(projId)) {
+                        mems.append(QJsonObject{
+                            {"id", m.id}, {"category", m.category}, {"content", m.content},
+                            {"pinned", m.pinned}, {"updatedAt", m.updatedAt}
+                        });
+                    }
+                    QJsonObject stateObj;
+                    if (stOpt.has_value()) {
+                        stateObj = QJsonObject{
+                            {"threadId", stOpt->threadId},
+                            {"compactedThroughTurn", stOpt->compactedThroughTurn},
+                            {"compactionCount", stOpt->compactionCount},
+                            {"compactionSummary", stOpt->compactionSummary},
+                            {"residualDiff", stOpt->residualDiff},
+                            {"graphJson", stOpt->graphJson},
+                            {"updatedAt", stOpt->updatedAt}
+                        };
+                    }
+                    const auto hist = storage_->listThreadMessages(tid);
+                    const QString report = DefaultAgentEngine::buildThreadContextReport(
+                        storage_.get(), projId, tid, hist, contextWindowTokens_);
+                    respond(200, {
+                        {"ok", true}, {"threadId", tid}, {"projectId", projId},
+                        {"hasState", stOpt.has_value()}, {"state", stateObj},
+                        {"projectMemories", mems}, {"report", report}
+                    });
+                    return;
+                }
+
+                if (method == "POST" && sub == "compact") {
+                    const auto provOpt = resolveEffectiveProvider();
+                    if (!provOpt.has_value()) {
+                        respond(400, {{"ok", false}, {"error", "No LLM provider configured"}});
+                        return;
+                    }
+                    QString projId = activeProject_.id;
+                    if (const auto thrOpt = storage_->getThread(tid)) projId = thrOpt->projectId;
+                    DefaultAgentTurnConfig cfg;
+                    cfg.provider = *provOpt;
+                    cfg.modelOverride = aiConfig_.modelOverride;
+                    cfg.workspacePath = resolveEffectiveWorkspace();
+                    cfg.projectId = projId;
+                    cfg.threadId = tid;
+                    cfg.contextWindowTokens = contextWindowTokens_;
+                    const auto hist = storage_->listThreadMessages(tid);
+                    defaultAgent_->runManualCompaction(cfg, hist, [respond](ManualCompactionResult res) {
+                        respond(res.ok ? 200 : 400, {
+                            {"ok", res.ok}, {"error", res.error},
+                            {"compactedThroughTurn", res.compactedThroughTurn},
+                            {"tokensBefore", res.tokensBefore}, {"tokensAfter", res.tokensAfter},
+                            {"summary", res.summary}, {"residualDiff", res.residualDiff}
+                        });
+                    });
+                    return;
+                }
+            }
+        }
+
+        // 8. Project Experience Memories CRUD
+        if (method == "POST" && path == "/api/memories") {
+            const QString act = body.value("action").toString("list").trimmed().toLower();
+            const QString pid = body.value("projectId").toString(activeProject_.id).trimmed();
+            if (act == "list") {
+                QJsonArray arr;
+                for (const auto& m : storage_->listProjectMemories(pid, qBound(1, body.value("limit").toInt(50), 200))) {
+                    arr.append(QJsonObject{
+                        {"id", m.id}, {"projectId", m.projectId}, {"category", m.category},
+                        {"content", m.content}, {"pinned", m.pinned}, {"updatedAt", m.updatedAt}
+                    });
+                }
+                respond(200, {{"ok", true}, {"projectId", pid}, {"memories", arr}});
+                return;
+            }
+            if (act == "save") {
+                const QString content = body.value("content").toString().trimmed();
+                if (content.isEmpty()) { respond(400, {{"ok", false}, {"error", "content is required"}}); return; }
+                ProjectMemoryRecord rec;
+                rec.id = body.value("id").toString().trimmed();
+                rec.projectId = pid;
+                rec.category = body.value("category").toString("pitfall").trimmed();
+                rec.content = content;
+                rec.sourceThreadId = activeThread_.id;
+                rec.pinned = body.value("pinned").toBool(false);
+                rec = storage_->saveProjectMemory(rec);
+                respond(200, {{"ok", true}, {"memory", QJsonObject{
+                    {"id", rec.id}, {"projectId", rec.projectId}, {"category", rec.category},
+                    {"content", rec.content}, {"pinned", rec.pinned}
+                }}});
+                return;
+            }
+            if (act == "delete") {
+                const QString id = body.value("id").toString().trimmed();
+                if (id.isEmpty()) { respond(400, {{"ok", false}, {"error", "id is required"}}); return; }
+                const bool ok = storage_->deleteProjectMemory(id);
+                respond(ok ? 200 : 404, {{"ok", ok}, {"deletedId", id}});
+                return;
+            }
+            if (act == "clear_project") {
+                storage_->clearProjectMemories(pid);
+                respond(200, {{"ok", true}, {"clearedProjectId", pid}});
+                return;
+            }
+            respond(400, {{"ok", false}, {"error", "action must be list|save|delete|clear_project"}});
+            return;
+        }
+
+        // 9. Workflows / Agents / Templates / Blueprints / Canvas Studio
+        if (method == "GET" && path == "/api/workflows") {
+            QJsonArray wfArr;
+            const auto defBp = defaultAgentLoopBlueprint();
+            wfArr.append(QJsonObject{
+                {"id", defBp.id}, {"name", defBp.name}, {"description", defBp.description},
+                {"isBuiltIn", true}, {"active", currentWorkflow_.id == defBp.id},
+                {"nodeCount", static_cast<int>(defBp.graph.nodes.size())},
+                {"wireCount", static_cast<int>(defBp.graph.wires.size())}
             });
+            for (const auto& wf : storage_->listWorkflows()) {
+                wfArr.append(QJsonObject{
+                    {"id", wf.id}, {"name", wf.name}, {"description", wf.description},
+                    {"isBuiltIn", false}, {"active", currentWorkflow_.id == wf.id},
+                    {"nodeCount", static_cast<int>(wf.graph.nodes.size())},
+                    {"wireCount", static_cast<int>(wf.graph.wires.size())},
+                    {"updatedAt", wf.updatedAt}
+                });
+            }
+            QJsonArray tplArr;
+            for (const auto& t : starterTemplates()) {
+                tplArr.append(QJsonObject{
+                    {"id", t.id}, {"name", t.name}, {"description", t.description},
+                    {"nodeCount", static_cast<int>(t.graph.nodes.size())}
+                });
+            }
+            QJsonArray bpArr;
+            for (const auto& bp : storage_->listBlueprints()) {
+                bpArr.append(QJsonObject{
+                    {"id", bp.id}, {"name", bp.name}, {"description", bp.description},
+                    {"nodeType", nodeTypeToString(bp.nodeType)}
+                });
+            }
+            respond(200, {
+                {"ok", true}, {"activeWorkflowId", currentWorkflow_.id},
+                {"workflows", wfArr}, {"templates", tplArr}, {"blueprints", bpArr}
+            });
+            return;
         }
-        QJsonObject stateObj;
-        if (stOpt.has_value()) {
-            stateObj = QJsonObject{
-                {"threadId", stOpt->threadId},
-                {"compactedThroughTurn", stOpt->compactedThroughTurn},
-                {"compactionCount", stOpt->compactionCount},
-                {"compactionSummary", stOpt->compactionSummary},
-                {"residualDiff", stOpt->residualDiff},
-                {"graphJson", stOpt->graphJson},
-                {"updatedAt", stOpt->updatedAt}
-            };
+
+        if (method == "GET" && path == "/api/workflow") {
+            const QString reqId = query.queryItemValue("id").trimmed();
+            WorkflowRecord rec = currentWorkflow_;
+            if (reqId.isEmpty() || reqId == currentWorkflow_.id) {
+                rec.graph = workbench_->canvas()->exportGraph();
+            } else if (reqId == "builtin_default_agent") {
+                rec = defaultAgentLoopBlueprint();
+            } else if (const auto wfOpt = storage_->getWorkflow(reqId)) {
+                rec = *wfOpt;
+            } else {
+                respond(404, {{"ok", false}, {"error", QString("Workflow not found: %1").arg(reqId)}});
+                return;
+            }
+            respond(200, {
+                {"ok", true}, {"selectedNodeId", selectedNodeId_},
+                {"workflow", QJsonObject{
+                    {"id", rec.id}, {"name", rec.name}, {"description", rec.description},
+                    {"graph", rec.graph.toJson()}
+                }}
+            });
+            return;
         }
-        return {{"ok", true}, {"threadId", tid}, {"projectId", projId}, {"hasState", stOpt.has_value()}, {"state", stateObj}, {"projectMemories", mems}};
-    };
-    h.stopThread = [this](const QString& threadId) -> QJsonObject {
-        const QString tid = (threadId.isEmpty() || threadId == "active") ? activeThread_.id : threadId;
-        const bool wasRunning = (defaultAgent_ && defaultAgent_->isRunning()) || (engine_ && engine_->isRunning());
-        if (tid == activeThread_.id || (defaultAgent_ && defaultAgent_->activeThreadId() == tid) || threadId == "active") {
-            stopAllExecution();
-            return {{"ok", true}, {"threadId", tid}, {"stopped", wasRunning}};
+
+        if (method == "POST" && path == "/api/workflows") {
+            const QString act = body.value("action").toString().trimmed().toLower();
+            if (act == "load") {
+                const QString id = body.value("id").toString().trimmed();
+                if (id.isEmpty() || id == "builtin_default_agent") {
+                    loadDefaultAgentCanvas();
+                } else if (storage_->getWorkflow(id).has_value()) {
+                    loadWorkflow(id);
+                } else {
+                    respond(404, {{"ok", false}, {"error", QString("Workflow not found: %1").arg(id)}});
+                    return;
+                }
+                if (body.value("openCanvas").toBool(false)) setCanvasOpen(true);
+                respond(200, {{"ok", true}, {"workflowId", currentWorkflow_.id}, {"workflowName", currentWorkflow_.name}});
+                return;
+            }
+            if (act == "create") {
+                WorkflowRecord rec;
+                const QString tplId = body.value("templateId").toString().trimmed();
+                if (!tplId.isEmpty()) {
+                    for (const auto& t : starterTemplates()) {
+                        if (t.id == tplId) { rec = t; break; }
+                    }
+                }
+                rec.id = generateId("wf");
+                const QString rawName = body.value("name").toString(rec.name.isEmpty() ? QString("未命名智能体") : rec.name).trimmed();
+                rec.name = uniqueAgentName(rawName);
+                if (body.contains("description")) rec.description = body.value("description").toString();
+                if (body.contains("graph") && body.value("graph").isObject()) {
+                    rec.graph = WorkflowGraph::fromJson(body.value("graph").toObject());
+                } else if (rec.graph.nodes.empty()) {
+                    const auto tpls = starterTemplates();
+                    for (const auto& t : tpls) {
+                        if (t.id == "tpl_blank") { rec.graph = t.graph; break; }
+                    }
+                }
+                rec = storage_->saveWorkflow(rec);
+                if (body.value("bindToActiveThread").toBool(false)) {
+                    activeThread_.workflowId = rec.id;
+                    storage_->saveThread(activeThread_);
+                }
+                loadWorkflow(rec.id);
+                if (body.value("openCanvas").toBool(false)) setCanvasOpen(true);
+                respond(200, {{"ok", true}, {"workflowId", rec.id}, {"workflowName", rec.name}, {"nodeCount", static_cast<int>(rec.graph.nodes.size())}});
+                return;
+            }
+            if (act == "save") {
+                saveCurrentWorkflow(true);
+                respond(200, {{"ok", true}, {"workflowId", currentWorkflow_.id}, {"workflowName", currentWorkflow_.name}});
+                return;
+            }
+            if (act == "rename") {
+                const QString id = body.value("id").toString(currentWorkflow_.id).trimmed();
+                const QString name = body.value("name").toString().trimmed();
+                if (name.isEmpty()) { respond(400, {{"ok", false}, {"error", "name is required"}}); return; }
+                if (id == currentWorkflow_.id) {
+                    currentWorkflow_.name = name;
+                    saveCurrentWorkflow(true);
+                    respond(200, {{"ok", true}, {"workflowId", currentWorkflow_.id}, {"workflowName", currentWorkflow_.name}});
+                    return;
+                }
+                auto opt = storage_->getWorkflow(id);
+                if (!opt) { respond(404, {{"ok", false}, {"error", "Workflow not found"}}); return; }
+                opt->name = name;
+                const auto saved = storage_->saveWorkflow(*opt);
+                respond(200, {{"ok", true}, {"workflowId", saved.id}, {"workflowName", saved.name}});
+                return;
+            }
+            if (act == "duplicate") {
+                const QString id = body.value("id").toString(currentWorkflow_.id).trimmed();
+                WorkflowRecord src = (id == "builtin_default_agent") ? defaultAgentLoopBlueprint()
+                                   : (id == currentWorkflow_.id ? currentWorkflow_ : WorkflowRecord{});
+                if (src.id.isEmpty()) {
+                    auto opt = storage_->getWorkflow(id);
+                    if (!opt) { respond(404, {{"ok", false}, {"error", "Workflow not found"}}); return; }
+                    src = *opt;
+                }
+                src.id = generateId("wf");
+                src.name = uniqueAgentName(body.value("name").toString(src.name + " 副本"));
+                const auto saved = storage_->saveWorkflow(src);
+                respond(200, {{"ok", true}, {"workflowId", saved.id}, {"workflowName", saved.name}});
+                return;
+            }
+            if (act == "delete") {
+                const QString id = body.value("id").toString().trimmed();
+                if (id.isEmpty() || id == "builtin_default_agent") {
+                    respond(400, {{"ok", false}, {"error", "Cannot delete built-in default agent"}});
+                    return;
+                }
+                const bool ok = storage_->deleteWorkflow(id);
+                if (activeThread_.workflowId == id) {
+                    activeThread_.workflowId.clear();
+                    storage_->saveThread(activeThread_);
+                }
+                if (currentWorkflow_.id == id) loadDefaultAgentCanvas();
+                syncSummaries();
+                respond(ok ? 200 : 404, {{"ok", ok}, {"deletedId", id}});
+                return;
+            }
+            if (act == "auto_layout") {
+                pushUndoSnapshot();
+                WorkflowGraph g = workbench_->canvas()->exportGraph();
+                AiArchitect::autoLayoutGraph(g);
+                workbench_->canvas()->loadGraph(g);
+                dirty_ = true;
+                respond(200, {{"ok", true}, {"nodeCount", static_cast<int>(g.nodes.size())}});
+                return;
+            }
+            if (act == "undo") {
+                performUndo();
+                respond(200, {{"ok", true}, {"undoDepth", static_cast<int>(undoStack_.size())}});
+                return;
+            }
+            if (act == "redo") {
+                performRedo();
+                respond(200, {{"ok", true}, {"redoDepth", static_cast<int>(redoStack_.size())}});
+                return;
+            }
+            if (act == "export_plugin") {
+                const QString id = body.value("id").toString(currentWorkflow_.id).trimmed();
+                WorkflowRecord rec = currentWorkflow_;
+                if (id == currentWorkflow_.id) rec.graph = workbench_->canvas()->exportGraph();
+                else if (id == "builtin_default_agent") rec = defaultAgentLoopBlueprint();
+                else if (auto opt = storage_->getWorkflow(id)) rec = *opt;
+                else { respond(404, {{"ok", false}, {"error", "Workflow not found"}}); return; }
+
+                const QString targetDir = body.value("targetDir").toString().trimmed().isEmpty()
+                                              ? QDir(dataDir_).filePath("exports/" + rec.id)
+                                              : QDir::cleanPath(body.value("targetDir").toString().trimmed());
+                QString err;
+                const QStringList files = exportPluginToDirectory(rec, targetDir, &err);
+                if (!err.isEmpty()) { respond(500, {{"ok", false}, {"error", err}}); return; }
+                respond(200, {{"ok", true}, {"targetDir", targetDir}, {"files", QJsonArray::fromStringList(files)}});
+                return;
+            }
+            respond(400, {{"ok", false}, {"error", "Unknown workflow action"}});
+            return;
         }
-        return {{"ok", false}, {"error", QString("Thread '%1' is not the active running thread").arg(tid)}};
-    };
-    bridge_->setHandlers(std::move(h));
+
+        if (method == "POST" && path == "/api/workflow/apply") {
+            const GraphPatch patch = GraphPatch::fromJson(body, workbench_->canvas()->exportGraph());
+            if (!patch.hasGraphChanges() && patch.workflowName.trimmed().isEmpty()) {
+                respond(400, {{"ok", false}, {"error", "Empty patch (provide graph, upsertNodes, upsertWires, removeNodeIds, removeWireIds, or workflowName)"}});
+                return;
+            }
+            setCanvasOpen(true);
+            applyPatchToCanvas(patch, true, selectedNodeId_);
+            const QString msg = patch.summary.isEmpty() ? QString("外部助手已更新工作流画布") : (QString("外部桥接：") + patch.summary);
+            threadPane_->appendSystemNotice(msg, "Ctrl+Z 可撤销。", true);
+            respond(200, {{"ok", true}, {"workflowName", currentWorkflow_.name}, {"nodeCount", workbench_->canvas()->nodeCount()}, {"wireCount", workbench_->canvas()->wireCount()}});
+            return;
+        }
+
+        // 10. Static Audit & Auto-Fix
+        if (method == "GET" && path == "/api/audit") {
+            QJsonObject out = AiArchitect::runStaticAudit(workbench_->canvas()->exportGraph()).toJson();
+            out.insert("ok", true);
+            respond(200, out);
+            return;
+        }
+        if (method == "POST" && path == "/api/audit/autofix") {
+            const WorkflowGraph beforeG = workbench_->canvas()->exportGraph();
+            const StaticAuditReport beforeRep = AiArchitect::runStaticAudit(beforeG);
+            const GraphPatch fix = AiArchitect::buildStaticAutoFixPatch(beforeG);
+            bool applied = false;
+            if (fix.hasGraphChanges()) {
+                setCanvasOpen(true);
+                applyPatchToCanvas(fix, true, selectedNodeId_);
+                applied = true;
+            }
+            const StaticAuditReport afterRep = AiArchitect::runStaticAudit(workbench_->canvas()->exportGraph());
+            respond(200, {
+                {"ok", true}, {"applied", applied},
+                {"scoreBefore", beforeRep.score}, {"scoreAfter", afterRep.score},
+                {"issuesRemaining", static_cast<int>(afterRep.issues.size())},
+                {"audit", afterRep.toJson()}
+            });
+            return;
+        }
+
+        // 11. Workflow Runs
+        if (method == "GET" && (path == "/api/runs/latest" || path == "/api/runs")) {
+            if (path == "/api/runs" && !query.hasQueryItem("id")) {
+                const QString wfId = query.queryItemValue("workflowId").trimmed();
+                bool limOk = false;
+                const int parsedLim = query.queryItemValue("limit").toInt(&limOk);
+                const int limit = limOk ? qBound(1, parsedLim, 100) : 20;
+                QJsonArray arr;
+                for (const auto& r : storage_->listRuns(wfId, limit)) {
+                    arr.append(QJsonObject{
+                        {"id", r.id}, {"workflowId", r.workflowId}, {"workflowName", r.workflowName},
+                        {"mode", r.mode}, {"status", r.status}, {"totalSteps", r.totalSteps},
+                        {"tokensIn", r.tokensIn}, {"tokensOut", r.tokensOut},
+                        {"startedAt", r.startedAt}, {"finishedAt", r.finishedAt}, {"error", r.error}
+                    });
+                }
+                respond(200, {{"ok", true}, {"runs", arr}});
+                return;
+            }
+            const auto runOpt = query.hasQueryItem("id")
+                                    ? storage_->getRun(query.queryItemValue("id").trimmed())
+                                    : getLatestWorkflowRun();
+            if (!runOpt) { respond(200, {{"ok", true}, {"hasRun", false}}); return; }
+            QJsonArray arr;
+            for (const auto& s : runOpt->steps) {
+                arr.append(QJsonObject{
+                    {"stepIndex", s.stepIndex}, {"nodeId", s.nodeId}, {"nodeLabel", s.nodeLabel},
+                    {"iteration", s.iteration}, {"status", s.status}, {"routedPort", s.routedPort},
+                    {"firewallLog", QJsonArray::fromStringList(s.firewallLog)},
+                    {"rawOutput", s.rawOutput}, {"durationMs", s.durationMs}
+                });
+            }
+            respond(200, {
+                {"ok", true}, {"hasRun", true},
+                {"run", QJsonObject{
+                    {"id", runOpt->id}, {"workflowId", runOpt->workflowId}, {"workflowName", runOpt->workflowName},
+                    {"mode", runOpt->mode}, {"status", runOpt->status}, {"error", runOpt->error},
+                    {"finalOutput", runOpt->finalOutput}, {"steps", arr}
+                }}
+            });
+            return;
+        }
+
+        if (method == "POST" && path == "/api/workflow/run") {
+            if (engine_->isRunning()) { respond(409, {{"ok", false}, {"error", "Workflow engine is already running"}}); return; }
+            const QString wfId = body.value("workflowId").toString().trimmed();
+            if (!wfId.isEmpty() && wfId != currentWorkflow_.id) {
+                if (storage_->getWorkflow(wfId).has_value()) loadWorkflow(wfId);
+            }
+            const QString mode = body.value("mode").toString().trimmed().toLower();
+            if (!mode.isEmpty()) {
+                activeThread_.runMode = (mode == "live") ? QString("local") : mode;
+            }
+            const QString inp = body.value("input").toString("外部触发执行任务");
+            if (activeThread_.workflowId.isEmpty() && !currentWorkflow_.id.isEmpty() && currentWorkflow_.id != "builtin_default_agent") {
+                activeThread_.workflowId = currentWorkflow_.id;
+                storage_->saveThread(activeThread_);
+                syncSummaries();
+            }
+            setCanvasOpen(true);
+            threadPane_->appendUserMessage(inp);
+            handleUserTask(inp, {});
+            respond(200, {{"ok", true}, {"status", "started"}, {"workflowId", currentWorkflow_.id}, {"mode", activeThread_.runMode}});
+            return;
+        }
+
+        // 12. Standalone Tool Library (list, policy, custom tool CRUD, direct async test execution, export/import)
+        if (method == "GET" && path == "/api/tools") {
+            const QString ws = resolveEffectiveWorkspace();
+            const auto sum = ToolLibrary::summarize(storage_.get(), ws, dataDir_);
+            const auto items = ToolLibrary::listAllItems(storage_.get(), ws, dataDir_);
+            QJsonArray arr;
+            for (const auto& it : items) {
+                QJsonObject o{
+                    {"id", it.id}, {"name", it.name}, {"titleZh", it.titleZh},
+                    {"description", it.description}, {"sourceKind", it.sourceKind},
+                    {"category", it.category}, {"tags", QJsonArray::fromStringList(it.tags)},
+                    {"safetyLevel", it.safetyLevel}, {"enabled", it.enabled},
+                    {"alwaysLoaded", it.alwaysLoaded}, {"approvalOverride", it.approvalOverride},
+                    {"callCount", it.callCount}, {"lastUsedAt", it.lastUsedAt},
+                    {"detailTarget", it.detailPathOrTarget}
+                };
+                if (it.schema.has_value()) o.insert("parametersSchema", it.schema->parametersSchema);
+                arr.append(o);
+            }
+            respond(200, {
+                {"ok", true},
+                {"summary", QJsonObject{
+                    {"totalBuiltin", sum.totalBuiltin}, {"totalCustom", sum.totalCustom},
+                    {"totalMcp", sum.totalMcp}, {"totalSkills", sum.totalSkills},
+                    {"enabledExecutable", sum.enabledExecutable},
+                    {"onDemandExecutable", sum.onDemandExecutable},
+                    {"alwaysLoadedExecutable", sum.alwaysLoadedExecutable}
+                }},
+                {"tools", arr}
+            });
+            return;
+        }
+
+        if (method == "POST" && path == "/api/tools") {
+            const QString act = body.value("action").toString().trimmed().toLower();
+            if (act == "set_policy") {
+                const QString name = body.value("name").toString().trimmed();
+                if (name.isEmpty()) { respond(400, {{"ok", false}, {"error", "name is required"}}); return; }
+                if (ToolLibrary::isBuiltInToolName(name)) {
+                    auto policies = ToolLibrary::loadBuiltInPolicies(storage_.get());
+                    ToolPolicyRecord pol = policies.value(name);
+                    if (body.contains("enabled")) pol.enabled = body.value("enabled").toBool(pol.enabled);
+                    if (body.contains("alwaysLoaded")) pol.alwaysLoaded = body.value("alwaysLoaded").toBool(pol.alwaysLoaded);
+                    if (body.contains("approvalOverride")) pol.approvalOverride = body.value("approvalOverride").toString(pol.approvalOverride);
+                    ToolLibrary::setBuiltInPolicy(storage_.get(), name, pol);
+                    reloadDisabledToolsFromLibrary();
+                    if (toolLibrary_) toolLibrary_->refreshLibrary();
+                    respond(200, {{"ok", true}, {"name", name}, {"enabled", pol.enabled}, {"alwaysLoaded", pol.alwaysLoaded}, {"approvalOverride", pol.approvalOverride}});
+                    return;
+                }
+                if (auto ctOpt = storage_->getCustomToolByName(name)) {
+                    if (body.contains("enabled")) ctOpt->enabled = body.value("enabled").toBool(ctOpt->enabled);
+                    if (body.contains("alwaysLoaded")) ctOpt->alwaysLoaded = body.value("alwaysLoaded").toBool(ctOpt->alwaysLoaded);
+                    if (body.contains("approvalOverride")) ctOpt->approvalOverride = body.value("approvalOverride").toString(ctOpt->approvalOverride);
+                    storage_->saveCustomTool(*ctOpt);
+                    reloadDisabledToolsFromLibrary();
+                    if (toolLibrary_) toolLibrary_->refreshLibrary();
+                    respond(200, {{"ok", true}, {"name", ctOpt->name}, {"enabled", ctOpt->enabled}, {"alwaysLoaded", ctOpt->alwaysLoaded}, {"approvalOverride", ctOpt->approvalOverride}});
+                    return;
+                }
+                respond(404, {{"ok", false}, {"error", QString("Tool not found: %1").arg(name)}});
+                return;
+            }
+            if (act == "save_custom") {
+                CustomToolRecord rec;
+                const QString existingId = body.value("id").toString().trimmed();
+                if (!existingId.isEmpty()) {
+                    if (auto ex = storage_->getCustomTool(existingId)) rec = *ex;
+                }
+                rec.name = body.value("name").toString(rec.name).trimmed();
+                QString nameErr;
+                if (!ToolLibrary::isValidCustomToolName(rec.name, &nameErr)) {
+                    respond(400, {{"ok", false}, {"error", nameErr}});
+                    return;
+                }
+                rec.titleZh = body.value("titleZh").toString(rec.titleZh.isEmpty() ? rec.name : rec.titleZh);
+                rec.description = body.value("description").toString(rec.description);
+                rec.category = body.value("category").toString(rec.category.isEmpty() ? QString("custom") : rec.category);
+                if (body.contains("tags") && body.value("tags").isArray()) {
+                    rec.tags.clear();
+                    for (const auto& tv : body.value("tags").toArray()) rec.tags << tv.toString();
+                }
+                rec.kind = body.value("kind").toString(rec.kind.isEmpty() ? QString("shell") : rec.kind);
+                rec.commandTemplate = body.value("commandTemplate").toString(rec.commandTemplate);
+                rec.httpMethod = body.value("httpMethod").toString(rec.httpMethod.isEmpty() ? QString("GET") : rec.httpMethod);
+                rec.httpUrlTemplate = body.value("httpUrlTemplate").toString(rec.httpUrlTemplate);
+                rec.httpHeadersJson = body.value("httpHeadersJson").toString(rec.httpHeadersJson);
+                rec.httpBodyTemplate = body.value("httpBodyTemplate").toString(rec.httpBodyTemplate);
+                if (body.contains("paramsSchema")) {
+                    rec.paramsSchemaJson = body.value("paramsSchema").isString()
+                                               ? body.value("paramsSchema").toString()
+                                               : QString::fromUtf8(QJsonDocument(body.value("paramsSchema").toObject()).toJson(QJsonDocument::Compact));
+                }
+                rec.safetyLevel = body.value("safetyLevel").toString(rec.safetyLevel.isEmpty() ? QString("readonly") : rec.safetyLevel);
+                rec.timeoutMs = body.value("timeoutMs").toInt(rec.timeoutMs > 0 ? rec.timeoutMs : 30000);
+                rec.enabled = body.value("enabled").toBool(rec.enabled);
+                rec.alwaysLoaded = body.value("alwaysLoaded").toBool(false);
+                rec.approvalOverride = body.value("approvalOverride").toString(rec.approvalOverride.isEmpty() ? QString("inherit") : rec.approvalOverride);
+                rec = storage_->saveCustomTool(rec);
+                reloadDisabledToolsFromLibrary();
+                if (toolLibrary_) toolLibrary_->refreshLibrary();
+                respond(200, {{"ok", true}, {"id", rec.id}, {"name", rec.name}});
+                return;
+            }
+            if (act == "delete_custom") {
+                QString id = body.value("id").toString().trimmed();
+                if (id.isEmpty() && body.contains("name")) {
+                    if (auto ct = storage_->getCustomToolByName(body.value("name").toString().trimmed())) id = ct->id;
+                }
+                const bool ok = !id.isEmpty() && storage_->deleteCustomTool(id);
+                if (ok && toolLibrary_) toolLibrary_->refreshLibrary();
+                respond(ok ? 200 : 404, {{"ok", ok}, {"deletedId", id}});
+                return;
+            }
+            if (act == "export_custom") {
+                const QByteArray bytes = ToolLibrary::exportCustomToolsJson(storage_.get());
+                respond(200, {{"ok", true}, {"export", QJsonDocument::fromJson(bytes).object()}});
+                return;
+            }
+            if (act == "import_custom") {
+                const QByteArray payload = body.value("json").isString()
+                                               ? body.value("json").toString().toUtf8()
+                                               : QJsonDocument(body.value("json").toObject()).toJson(QJsonDocument::Compact);
+                QString err;
+                const int cnt = ToolLibrary::importCustomToolsJson(storage_.get(), payload, &err);
+                if (!err.isEmpty()) { respond(400, {{"ok", false}, {"error", err}}); return; }
+                reloadDisabledToolsFromLibrary();
+                if (toolLibrary_) toolLibrary_->refreshLibrary();
+                respond(200, {{"ok", true}, {"importedCount", cnt}});
+                return;
+            }
+            if (act == "test_tool") {
+                const QString name = body.value("name").toString().trimmed();
+                const QJsonObject args = body.value("args").toObject();
+                const QString env = body.value("executionEnv").toString(
+                    (activeThread_.runMode == "local" || activeThread_.runMode == "live") ? "local" : "sandbox");
+                if (name.isEmpty()) { respond(400, {{"ok", false}, {"error", "name is required"}}); return; }
+                const QString ws = resolveEffectiveWorkspace();
+                if (name == "search_tools") {
+                    const auto sr = ToolLibrary::searchForAgent(storage_.get(), ws, dataDir_,
+                                                                args.value("query").toString(),
+                                                                args.value("category").toString("all"),
+                                                                args.value("list_all").toBool(false));
+                    respond(200, {{"ok", true}, {"output", sr.formattedOutput}, {"matchedCount", static_cast<int>(sr.matchedItems.size())}});
+                    return;
+                }
+                const auto resolved = ToolLibrary::resolveExecutableTool(storage_.get(), name, disabledTools_, false);
+                if (!resolved.has_value()) {
+                    respond(404, {{"ok", false}, {"error", QString("Tool '%1' is disabled or not found").arg(name)}});
+                    return;
+                }
+                ToolCallRequest tc{generateId("mcp_tc"), name, args, QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact))};
+                const auto safety = resolved->customRecord.has_value()
+                                        ? CodexToolRunner::assessCustomToolSafety(*resolved->customRecord, tc, toolApprovalPolicy_, env)
+                                        : CodexToolRunner::assessSafety(tc, ws, toolApprovalPolicy_, env);
+                if (safety.decision == ApprovalDecision::Deny || safety.level == ToolSafetyLevel::HighRisk) {
+                    respond(403, {
+                        {"ok", false},
+                        {"error", QString("Blocked direct MCP tool execution (%1): %2").arg(safety.level == ToolSafetyLevel::HighRisk ? "L2 HighRisk requires interactive approval in desktop UI" : "Denied by policy", safety.reason)}
+                    });
+                    return;
+                }
+                auto onDone = [respond](ToolExecResult r) {
+                    respond(r.ok ? 200 : 400, {
+                        {"ok", r.ok}, {"output", r.output}, {"error", r.error},
+                        {"durationMs", r.durationMs}, {"savedImagePath", r.savedImagePath},
+                        {"imageCount", r.imageDataUrls.size()}
+                    });
+                };
+                if (resolved->customRecord.has_value()) {
+                    bridgeToolRunner_->executeCustomTool(*resolved->customRecord, args, ws, onDone, env);
+                } else {
+                    bridgeToolRunner_->execute(tc, ws, onDone, env);
+                }
+                return;
+            }
+            respond(400, {{"ok", false}, {"error", "action must be set_policy|save_custom|delete_custom|test_tool|export_custom|import_custom"}});
+            return;
+        }
+
+        // 13. External MCP Server Connections stored in AgentFlowHarness
+        if (method == "POST" && path == "/api/mcp-servers") {
+            const QString act = body.value("action").toString("list").trimmed().toLower();
+            auto servers = loadMcpServers(storage_.get());
+            if (act == "list") {
+                QJsonArray arr;
+                for (const auto& s : servers) {
+                    arr.append(QJsonObject{
+                        {"id", s.id}, {"name", s.name}, {"transport", s.transport},
+                        {"commandOrUrl", s.commandOrUrl}, {"args", s.args}, {"enabled", s.enabled}
+                    });
+                }
+                respond(200, {{"ok", true}, {"servers", arr}});
+                return;
+            }
+            if (act == "save") {
+                McpServerConfig cfg;
+                cfg.id = body.value("id").toString().trimmed();
+                if (cfg.id.isEmpty()) cfg.id = generateId("mcp");
+                cfg.name = body.value("name").toString().trimmed();
+                cfg.transport = body.value("transport").toString("stdio").trimmed();
+                cfg.commandOrUrl = body.value("commandOrUrl").toString().trimmed();
+                cfg.args = body.value("args").toString().trimmed();
+                cfg.enabled = body.value("enabled").toBool(true);
+                if (cfg.name.isEmpty() || cfg.commandOrUrl.isEmpty()) {
+                    respond(400, {{"ok", false}, {"error", "name and commandOrUrl are required"}});
+                    return;
+                }
+                bool updated = false;
+                for (auto& ex : servers) {
+                    if (ex.id == cfg.id) { ex = cfg; updated = true; break; }
+                }
+                if (!updated) servers.push_back(cfg);
+                saveMcpServers(storage_.get(), servers);
+                if (toolLibrary_) toolLibrary_->refreshLibrary();
+                respond(200, {{"ok", true}, {"id", cfg.id}, {"name", cfg.name}});
+                return;
+            }
+            if (act == "toggle") {
+                const QString id = body.value("id").toString().trimmed();
+                bool found = false;
+                for (auto& ex : servers) {
+                    if (ex.id == id) { ex.enabled = body.value("enabled").toBool(!ex.enabled); found = true; break; }
+                }
+                if (!found) { respond(404, {{"ok", false}, {"error", "MCP server not found"}}); return; }
+                saveMcpServers(storage_.get(), servers);
+                if (toolLibrary_) toolLibrary_->refreshLibrary();
+                respond(200, {{"ok", true}, {"id", id}});
+                return;
+            }
+            if (act == "delete") {
+                const QString id = body.value("id").toString().trimmed();
+                const size_t before = servers.size();
+                servers.erase(std::remove_if(servers.begin(), servers.end(), [&](const McpServerConfig& s) { return s.id == id; }), servers.end());
+                saveMcpServers(storage_.get(), servers);
+                if (toolLibrary_) toolLibrary_->refreshLibrary();
+                respond(servers.size() < before ? 200 : 404, {{"ok", servers.size() < before}, {"deletedId", id}});
+                return;
+            }
+            respond(400, {{"ok", false}, {"error", "action must be list|save|toggle|delete"}});
+            return;
+        }
+
+        // 14. Model Providers (list redacted, save with DPAPI encryption, delete, set_default, live async connectivity test)
+        if (method == "GET" && path == "/api/providers") {
+            QJsonArray arr;
+            for (const auto& p : storage_->listProviders()) {
+                arr.append(QJsonObject{
+                    {"id", p.id}, {"name", p.name}, {"providerType", p.providerType},
+                    {"baseUrl", p.baseUrl}, {"defaultModel", p.defaultModel},
+                    {"isDefault", p.isDefault}, {"hasApiKey", !p.apiKey.trimmed().isEmpty()},
+                    {"updatedAt", p.updatedAt}
+                });
+            }
+            respond(200, {{"ok", true}, {"providers", arr}});
+            return;
+        }
+        if (method == "POST" && path == "/api/providers") {
+            const QString act = body.value("action").toString().trimmed().toLower();
+            if (act == "save") {
+                ProviderConfig p;
+                p.id = body.value("id").toString().trimmed();
+                if (!p.id.isEmpty()) {
+                    if (auto ex = storage_->getProvider(p.id)) p = *ex;
+                }
+                p.name = body.value("name").toString(p.name).trimmed();
+                p.providerType = body.value("providerType").toString(p.providerType.isEmpty() ? QString("openai_compat") : p.providerType).trimmed();
+                p.baseUrl = body.value("baseUrl").toString(p.baseUrl).trimmed();
+                p.defaultModel = body.value("defaultModel").toString(p.defaultModel).trimmed();
+                if (body.contains("apiKey")) p.apiKey = body.value("apiKey").toString().trimmed();
+                p.isDefault = body.value("isDefault").toBool(p.isDefault);
+                if (p.name.isEmpty() || p.baseUrl.isEmpty() || p.defaultModel.isEmpty()) {
+                    respond(400, {{"ok", false}, {"error", "name, baseUrl, and defaultModel are required"}});
+                    return;
+                }
+                p = storage_->saveProvider(p);
+                workbench_->inspector()->setProviders(storage_->listProviders());
+                syncSummaries();
+                respond(200, {{"ok", true}, {"id", p.id}, {"name", p.name}, {"isDefault", p.isDefault}});
+                return;
+            }
+            if (act == "delete") {
+                const QString id = body.value("id").toString().trimmed();
+                const bool ok = !id.isEmpty() && storage_->deleteProvider(id);
+                if (ok) {
+                    workbench_->inspector()->setProviders(storage_->listProviders());
+                    syncSummaries();
+                }
+                respond(ok ? 200 : 404, {{"ok", ok}, {"deletedId", id}});
+                return;
+            }
+            if (act == "set_default") {
+                const QString id = body.value("id").toString().trimmed();
+                auto opt = storage_->getProvider(id);
+                if (!opt) { respond(404, {{"ok", false}, {"error", "Provider not found"}}); return; }
+                opt->isDefault = true;
+                storage_->saveProvider(*opt);
+                aiConfig_.providerId = opt->id;
+                aiConfig_.save(*storage_);
+                syncSummaries();
+                respond(200, {{"ok", true}, {"defaultProviderId", opt->id}});
+                return;
+            }
+            if (act == "test") {
+                const QString id = body.value("id").toString().trimmed();
+                const auto opt = id.isEmpty() ? resolveEffectiveProvider() : storage_->getProvider(id);
+                if (!opt) { respond(404, {{"ok", false}, {"error", "Provider not found"}}); return; }
+                llmClient_->testProvider(*opt, [respond, name = opt->name, model = opt->defaultModel](LlmResponse r) {
+                    respond(r.ok ? 200 : 502, {
+                        {"ok", r.ok}, {"providerName", name}, {"model", model},
+                        {"reply", r.text.left(200)}, {"error", r.error},
+                        {"durationMs", r.durationMs}, {"tokensIn", r.tokensIn}, {"tokensOut", r.tokensOut}
+                    });
+                });
+                return;
+            }
+            respond(400, {{"ok", false}, {"error", "action must be save|delete|set_default|test"}});
+            return;
+        }
+
+        respond(404, {
+            {"ok", false},
+            {"error", QString("Unknown endpoint: %1 %2").arg(method, path)},
+            {"endpoints", QJsonArray{
+                "GET /api/health", "POST /api/ui", "GET/POST /api/settings",
+                "GET/POST /api/projects", "GET/POST /api/threads",
+                "GET /api/threads/active", "GET /api/threads/<id>/messages",
+                "POST /api/threads/<id>/send", "POST /api/threads/<id>/gate",
+                "POST /api/threads/<id>/stop", "GET /api/threads/<id>/turns",
+                "GET /api/threads/<id>/context-state", "POST /api/threads/<id>/compact",
+                "POST /api/memories", "GET/POST /api/workflows", "GET /api/workflow",
+                "POST /api/workflow/apply", "GET /api/audit", "POST /api/audit/autofix",
+                "GET /api/runs", "GET /api/runs/latest", "POST /api/workflow/run",
+                "GET/POST /api/tools", "POST /api/mcp-servers", "GET/POST /api/providers"
+            }}
+        });
+    });
 }
 
 void MainWindow::restartLocalBridge() {

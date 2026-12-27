@@ -1,11 +1,13 @@
 #include "core/LocalBridge.h"
 
 #include <QHostAddress>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QPointer>
 #include <QTcpSocket>
 #include <QTimer>
 #include <QUrl>
+#include <memory>
 
 namespace af {
 
@@ -34,6 +36,20 @@ void LocalBridgeServer::stop() {
     }
 }
 
+QByteArray LocalBridgeServer::statusReasonPhrase(int statusCode) {
+    switch (statusCode) {
+    case 200: return "OK";
+    case 201: return "Created";
+    case 400: return "Bad Request";
+    case 404: return "Not Found";
+    case 409: return "Conflict";
+    case 413: return "Payload Too Large";
+    case 500: return "Internal Server Error";
+    case 503: return "Service Unavailable";
+    default:  return (statusCode >= 200 && statusCode < 300) ? "OK" : "Error";
+    }
+}
+
 void LocalBridgeServer::onNewConnection() {
     while (server_->hasPendingConnections()) {
         QTcpSocket* sock = server_->nextPendingConnection();
@@ -42,19 +58,25 @@ void LocalBridgeServer::onNewConnection() {
         auto buffer = std::make_shared<QByteArray>();
         auto handled = std::make_shared<bool>(false);
 
-        // Guard against stalled clients (clean up after 5s)
+        // Guard against stalled clients while reading request headers/body (extended on async route)
         auto* guardTimer = new QTimer(sock);
         guardTimer->setSingleShot(true);
-        connect(guardTimer, &QTimer::timeout, sock, [sock]() { sock->disconnectFromHost(); });
-        guardTimer->start(5000);
+        connect(guardTimer, &QTimer::timeout, sock, [sock]() {
+            if (sock && sock->state() == QAbstractSocket::ConnectedState) {
+                sendJsonResponse(sock, 504, {{"ok", false}, {"error", "Bridge request timed out"}});
+            } else if (sock) {
+                sock->disconnectFromHost();
+            }
+        });
+        guardTimer->start(15000);
 
         connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
-        connect(sock, &QTcpSocket::readyRead, this, [this, sock, buffer, handled]() {
+        connect(sock, &QTcpSocket::readyRead, this, [this, sock, guardTimer, buffer, handled]() {
             if (*handled) return;
             buffer->append(sock->readAll());
-            if (buffer->size() > 4 * 1024 * 1024) { // 4 MB safety ceiling
+            if (buffer->size() > 8 * 1024 * 1024) { // 8 MB safety ceiling
                 *handled = true;
-                sendJsonResponse(sock, 413, "Payload Too Large", {{"ok", false}, {"error", "Payload too large"}});
+                sendJsonResponse(sock, 413, {{"ok", false}, {"error", "Payload too large (limit 8MB)"}});
                 return;
             }
 
@@ -74,12 +96,12 @@ void LocalBridgeServer::onNewConnection() {
             if (buffer->size() < totalExpected) return;
 
             *handled = true;
-            handleHttpRequest(sock, buffer->left(totalExpected));
+            handleHttpRequest(sock, guardTimer, buffer->left(totalExpected));
         });
     }
 }
 
-void LocalBridgeServer::handleHttpRequest(QTcpSocket* sock, const QByteArray& rawRequest) {
+void LocalBridgeServer::handleHttpRequest(QTcpSocket* sock, QTimer* guardTimer, const QByteArray& rawRequest) {
     const int headerEnd = rawRequest.indexOf("\r\n\r\n");
     const QByteArray head = (headerEnd >= 0) ? rawRequest.left(headerEnd) : rawRequest;
     const QByteArray bodyBytes = (headerEnd >= 0) ? rawRequest.mid(headerEnd + 4) : QByteArray();
@@ -88,115 +110,59 @@ void LocalBridgeServer::handleHttpRequest(QTcpSocket* sock, const QByteArray& ra
     const QByteArray reqLine = (firstLineEnd >= 0) ? head.left(firstLineEnd) : head;
     const QList<QByteArray> parts = reqLine.split(' ');
     if (parts.size() < 2) {
-        sendJsonResponse(sock, 400, "Bad Request", {{"ok", false}, {"error", "Malformed HTTP request"}});
+        sendJsonResponse(sock, 400, {{"ok", false}, {"error", "Malformed HTTP request"}});
         return;
     }
 
     const QString method = QString::fromLatin1(parts[0]).toUpper();
-    QString path = QString::fromUtf8(parts[1]);
-    const int qIdx = path.indexOf('?');
-    if (qIdx >= 0) path = path.left(qIdx);
+    const QUrl targetUrl("http://127.0.0.1" + QString::fromUtf8(parts[1]));
+    const QString path = targetUrl.path();
+    const QUrlQuery query(targetUrl);
 
     if (method == "OPTIONS") {
-        sendJsonResponse(sock, 200, "OK", {{"ok", true}});
+        sendJsonResponse(sock, 200, {{"ok", true}});
         return;
     }
 
     QJsonObject bodyObj;
     if (!bodyBytes.trimmed().isEmpty()) {
-        const QJsonDocument doc = QJsonDocument::fromJson(bodyBytes);
-        if (!doc.isObject()) {
-            sendJsonResponse(sock, 400, "Bad Request", {{"ok", false}, {"error", "Request body must be a JSON object"}});
+        QJsonParseError perr{};
+        const QJsonDocument doc = QJsonDocument::fromJson(bodyBytes, &perr);
+        if (perr.error != QJsonParseError::NoError || !doc.isObject()) {
+            sendJsonResponse(sock, 400, {{"ok", false}, {"error", "Request body must be a valid JSON object"}});
             return;
         }
         bodyObj = doc.object();
     }
 
-    if (method == "GET" && path == "/api/health") {
-        sendJsonResponse(sock, 200, "OK", handlers_.getHealth ? handlers_.getHealth() : QJsonObject{{"ok", true}});
+    if (!routeHandler_) {
+        sendJsonResponse(sock, 503, {{"ok", false}, {"error", "Bridge router not initialized"}});
         return;
-    }
-    if (method == "GET" && path == "/api/workflow") {
-        sendJsonResponse(sock, 200, "OK", handlers_.getWorkflow ? handlers_.getWorkflow() : QJsonObject{{"ok", false}});
-        return;
-    }
-    if (method == "POST" && path == "/api/workflow/apply") {
-        if (!handlers_.applyPatch) {
-            sendJsonResponse(sock, 503, "Service Unavailable", {{"ok", false}, {"error", "Handler unavailable"}});
-            return;
-        }
-        const QJsonObject res = handlers_.applyPatch(bodyObj);
-        const bool ok = res.value("ok").toBool(false);
-        sendJsonResponse(sock, ok ? 200 : 400, ok ? "OK" : "Bad Request", res);
-        return;
-    }
-    if (method == "GET" && path == "/api/audit") {
-        sendJsonResponse(sock, 200, "OK", handlers_.runAudit ? handlers_.runAudit() : QJsonObject{{"ok", false}});
-        return;
-    }
-    if (method == "GET" && path == "/api/runs/latest") {
-        sendJsonResponse(sock, 200, "OK", handlers_.getLatestRun ? handlers_.getLatestRun() : QJsonObject{{"ok", false}});
-        return;
-    }
-    if (method == "POST" && path == "/api/workflow/run") {
-        if (!handlers_.triggerRun) {
-            sendJsonResponse(sock, 503, "Service Unavailable", {{"ok", false}, {"error", "Handler unavailable"}});
-            return;
-        }
-        const QJsonObject res = handlers_.triggerRun(bodyObj);
-        const bool ok = res.value("ok").toBool(false);
-        sendJsonResponse(sock, ok ? 200 : 400, ok ? "OK" : "Bad Request", res);
-        return;
-    }
-    if (method == "GET" && path == "/api/threads/active") {
-        sendJsonResponse(sock, 200, "OK", handlers_.getActiveThread ? handlers_.getActiveThread() : QJsonObject{{"ok", false}});
-        return;
-    }
-    if (path.startsWith("/api/threads/")) {
-        const QString tail = path.mid(QString("/api/threads/").size());
-        const QStringList segs = tail.split('/', Qt::SkipEmptyParts);
-        if (segs.size() == 2) {
-            const QString tid = QUrl::fromPercentEncoding(segs[0].toUtf8());
-            const QString sub = segs[1];
-            if (method == "GET" && sub == "turns") {
-                sendJsonResponse(sock, 200, "OK", handlers_.getThreadTurns ? handlers_.getThreadTurns(tid) : QJsonObject{{"ok", false}});
-                return;
-            }
-            if (method == "GET" && sub == "context-state") {
-                sendJsonResponse(sock, 200, "OK", handlers_.getThreadContextState ? handlers_.getThreadContextState(tid) : QJsonObject{{"ok", false}});
-                return;
-            }
-            if (method == "POST" && sub == "stop") {
-                if (!handlers_.stopThread) {
-                    sendJsonResponse(sock, 503, "Service Unavailable", {{"ok", false}, {"error", "Handler unavailable"}});
-                    return;
-                }
-                const QJsonObject res = handlers_.stopThread(tid);
-                const bool ok = res.value("ok").toBool(false);
-                sendJsonResponse(sock, ok ? 200 : 400, ok ? "OK" : "Bad Request", res);
-                return;
-            }
-        }
     }
 
-    sendJsonResponse(sock, 404, "Not Found", {
-        {"ok", false},
-        {"error", QString("Unknown endpoint: %1 %2").arg(method, path)},
-        {"endpoints", QJsonArray{
-            "GET /api/health", "GET /api/workflow", "POST /api/workflow/apply",
-            "GET /api/audit", "GET /api/runs/latest", "POST /api/workflow/run",
-            "GET /api/threads/active", "GET /api/threads/<id>/turns",
-            "GET /api/threads/<id>/context-state", "POST /api/threads/<id>/stop"
-        }}
-    });
+    // Extend guard timer up to 130s to cleanly accommodate async LLM/compaction/tool-test operations
+    if (guardTimer) guardTimer->start(130000);
+
+    QPointer<QTcpSocket> safeSock(sock);
+    QPointer<QTimer> safeTimer(guardTimer);
+    auto sent = std::make_shared<bool>(false);
+    RespondFn respond = [safeSock, safeTimer, sent](int statusCode, const QJsonObject& payload) {
+        if (*sent) return;
+        *sent = true;
+        if (safeTimer) safeTimer->stop();
+        if (!safeSock || safeSock->state() != QAbstractSocket::ConnectedState) return;
+        sendJsonResponse(safeSock.data(), statusCode, payload);
+    };
+
+    routeHandler_(method, path, query, bodyObj, std::move(respond));
 }
 
-void LocalBridgeServer::sendJsonResponse(QTcpSocket* sock, int statusCode, const QByteArray& statusText, const QJsonObject& payload) {
+void LocalBridgeServer::sendJsonResponse(QTcpSocket* sock, int statusCode, const QJsonObject& payload) {
     if (!sock) return;
     const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
     QByteArray resp;
     resp.reserve(body.size() + 256);
-    resp += "HTTP/1.1 " + QByteArray::number(statusCode) + " " + statusText + "\r\n";
+    resp += "HTTP/1.1 " + QByteArray::number(statusCode) + " " + statusReasonPhrase(statusCode) + "\r\n";
     resp += "Content-Type: application/json; charset=utf-8\r\n";
     resp += "Content-Length: " + QByteArray::number(body.size()) + "\r\n";
     resp += "Connection: close\r\n\r\n";

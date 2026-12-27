@@ -27,6 +27,12 @@ try {
         New-Item -ItemType Directory -Force $assetsDst | Out-Null
         Copy-Item (Join-Path $assetsSrc "*") $assetsDst -Recurse -Force
     }
+    $bridgeSrc = Join-Path $root "bridge"
+    if (Test-Path $bridgeSrc) {
+        $bridgeDst = Join-Path $distDir "bridge"
+        New-Item -ItemType Directory -Force $bridgeDst | Out-Null
+        Copy-Item (Join-Path $bridgeSrc "*") $bridgeDst -Recurse -Force
+    }
     & "D:\Qt\6.8.1\mingw_64\bin\windeployqt.exe" --release --no-translations --no-opengl-sw (Join-Path $distDir "AgentFlowHarness.exe")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

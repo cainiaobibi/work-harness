@@ -562,11 +562,22 @@ StaticAuditReport AiArchitect::runStaticAudit(const WorkflowGraph& graph) {
                          "总控节点应同时具备「调度(dispatch)」和「通过(pass)」两条路径以闭合裁决循环。",
                          "补齐缺失的调度或通过连线。", 14);
             }
-            if (n.maxRetries <= 0 || n.maxRetries > 15) {
+            bool hasSupervisorCritic = false;
+            for (const auto& w : graph.wires) {
+                if (w.targetNodeId == n.id) {
+                    if (const NodeSpec* src = graph.findNode(w.sourceNodeId)) {
+                        if (src->type == NodeType::Critic && src->zeroHistory) {
+                            hasSupervisorCritic = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ((n.maxRetries < 0) || (n.maxRetries == 0 && !hasSupervisorCritic) || n.maxRetries > 15) {
                 addIssue("warn", "loop", n.id, "",
                          QString("总控重派上限风险：%1").arg(n.label),
                          "重派轮次配置异常，可能触发死循环或无法收敛。",
-                         "将 maxRetries 设为 2～5 轮。", 8);
+                         "将 maxRetries 设为 2～5 轮，或接入零历史旁侧监工节点动态管控空转。", 8);
             }
         }
     }

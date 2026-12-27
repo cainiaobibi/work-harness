@@ -121,6 +121,7 @@ private:
     std::unique_ptr<Storage> storage_;
     LlmClient* llmClient_ = nullptr;
     DefaultAgentEngine* defaultAgent_ = nullptr;
+    CodexToolRunner* bridgeToolRunner_ = nullptr;
     ExecutionEngine* engine_ = nullptr;
     AiArchitect* architect_ = nullptr;
     LocalBridgeServer* bridge_ = nullptr;
@@ -130,6 +131,7 @@ private:
     int maxToolRounds_ = 0;               // 0 = unlimited for long autonomous tasks
     bool enableSupervisor_ = true;        // Zero-history LLM Sidecar Supervisor (旁侧监工)
     QSet<QString> disabledTools_;
+    std::optional<HumanWaitPayload> pendingGatePayload_;
 
     bool winFrameInitialized_ = false;
     quint64 directChatToken_ = 0;
