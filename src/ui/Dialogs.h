@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/AiArchitect.h"
+#include "core/ExtensionInstaller.h"
 #include "core/LlmClient.h"
 #include "core/Models.h"
 #include "core/Storage.h"
@@ -15,6 +16,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QTabWidget>
 
 namespace af {
 
@@ -152,7 +154,7 @@ private:
     std::optional<ComposerContextItem> picked_;
 };
 
-// Minimalist MCP Connections manager persisted in SQLite app_settings
+// MCP Connections manager persisted in SQLite app_settings (with DPAPI-protected env/headers & live tools/list sync)
 class McpManagerDialog : public QDialog {
     Q_OBJECT
 public:
@@ -162,6 +164,7 @@ private:
     void reloadList();
     void loadForm(const McpServerConfig& cfg);
     void resetForm();
+    McpServerConfig buildConfigFromForm() const;
 
     ThemePalette theme_;
     Storage* storage_ = nullptr;
@@ -172,7 +175,45 @@ private:
     QComboBox* transportCombo_ = nullptr;
     QLineEdit* targetEd_ = nullptr;
     QLineEdit* argsEd_ = nullptr;
+    QLineEdit* cwdEd_ = nullptr;
+    QPlainTextEdit* envOrHeadersEd_ = nullptr;
+    QLabel* envOrHeadersLbl_ = nullptr;
+    QLabel* syncStatusLbl_ = nullptr;
+    QPushButton* syncBtn_ = nullptr;
     QCheckBox* enabledChk_ = nullptr;
+};
+
+// Universal MCP / Skill / Plugin Installer (GitHub Repo URL, Standard mcpServers/server.json Paste, Local Folder or SKILL.md)
+class ExtensionInstallDialog : public QDialog {
+    Q_OBJECT
+public:
+    ExtensionInstallDialog(const ThemePalette& theme,
+                           Storage* storage,
+                           const QString& dataDir,
+                           int initialTab = 0,
+                           QWidget* parent = nullptr);
+
+    bool installedAnything() const { return installedAnything_; }
+
+private:
+    void populatePreview(const ExtensionInspectionResult& res);
+    void runInstallAndOptionalSync();
+
+    ThemePalette theme_;
+    Storage* storage_ = nullptr;
+    QString dataDir_;
+    ExtensionInspectionResult currentInspection_;
+    bool installedAnything_ = false;
+
+    QTabWidget* tabs_ = nullptr;
+    QLineEdit* ghRepoEd_ = nullptr;
+    QPushButton* ghFetchBtn_ = nullptr;
+    QPlainTextEdit* jsonEd_ = nullptr;
+    QPushButton* jsonParseBtn_ = nullptr;
+    QLabel* statusLbl_ = nullptr;
+    QListWidget* previewList_ = nullptr;
+    QCheckBox* autoSyncChk_ = nullptr;
+    QPushButton* installBtn_ = nullptr;
 };
 
 // Native C++20 Codex-Monochrome Agent Library Manager:

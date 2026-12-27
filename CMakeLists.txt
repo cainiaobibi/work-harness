@@ -28,6 +28,10 @@ set(CORE_SOURCES
     src/core/CodexTools.cpp
     src/core/ToolLibrary.h
     src/core/ToolLibrary.cpp
+    src/core/McpClient.h
+    src/core/McpClient.cpp
+    src/core/ExtensionInstaller.h
+    src/core/ExtensionInstaller.cpp
     src/core/ComputerUse.h
     src/core/ComputerUse.cpp
     src/core/ContextEngine.h

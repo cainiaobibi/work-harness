@@ -1,4 +1,6 @@
 #include "ui/MainWindow.h"
+#include "core/ExtensionInstaller.h"
+#include "core/McpClient.h"
 #include "core/PluginExporter.h"
 #include "core/Templates.h"
 #include "core/ToolLibrary.h"
@@ -1242,7 +1244,15 @@ void MainWindow::showComposerPlusMenu(QWidget* anchor) {
         }
         skillSub->addSeparator();
     }
-    QAction* importSkillAct = skillSub->addAction(renderVectorIcon(IconId::Plus, theme_.inkSecondary, 13), "导入外部 SKILL.md…");
+    QAction* installExtFromSkillAct = skillSub->addAction(renderVectorIcon(IconId::Package, theme_.inkPrimary, 13), "从 GitHub / 本地安装 Skill & MCP…");
+    connect(installExtFromSkillAct, &QAction::triggered, this, [this]() {
+        ExtensionInstallDialog dlg(theme_, storage_.get(), dataDir_, 0, this);
+        if (dlg.exec() == QDialog::Accepted || dlg.installedAnything()) {
+            if (toolLibrary_) toolLibrary_->refreshLibrary();
+            syncSummaries();
+        }
+    });
+    QAction* importSkillAct = skillSub->addAction(renderVectorIcon(IconId::Plus, theme_.inkSecondary, 13), "临时挂载外部 SKILL.md…");
     connect(importSkillAct, &QAction::triggered, this, [this, ws]() {
         const QString fp = QFileDialog::getOpenFileName(this, "选择 Skill Markdown 文件", ws, "Markdown (*.md);;All (*.*)");
         if (fp.isEmpty()) return;
@@ -3502,10 +3512,12 @@ void MainWindow::wireLocalBridge() {
         // 12. Standalone Tool Library (list, policy, custom tool CRUD, direct async test execution, export/import)
         if (method == "GET" && path == "/api/tools") {
             const QString ws = resolveEffectiveWorkspace();
+            const bool includeMcpTools = (query.queryItemValue("includeMcpTools") == "1" || query.queryItemValue("includeMcpTools") == "true");
             const auto sum = ToolLibrary::summarize(storage_.get(), ws, dataDir_);
             const auto items = ToolLibrary::listAllItems(storage_.get(), ws, dataDir_);
             QJsonArray arr;
             for (const auto& it : items) {
+                if (it.sourceKind == "mcp_tool" && !includeMcpTools) continue;
                 QJsonObject o{
                     {"id", it.id}, {"name", it.name}, {"titleZh", it.titleZh},
                     {"description", it.description}, {"sourceKind", it.sourceKind},
@@ -3522,7 +3534,8 @@ void MainWindow::wireLocalBridge() {
                 {"ok", true},
                 {"summary", QJsonObject{
                     {"totalBuiltin", sum.totalBuiltin}, {"totalCustom", sum.totalCustom},
-                    {"totalMcp", sum.totalMcp}, {"totalSkills", sum.totalSkills},
+                    {"totalMcp", sum.totalMcp}, {"totalMcpTools", sum.totalMcpTools},
+                    {"totalSkills", sum.totalSkills},
                     {"enabledExecutable", sum.enabledExecutable},
                     {"onDemandExecutable", sum.onDemandExecutable},
                     {"alwaysLoadedExecutable", sum.alwaysLoadedExecutable}
@@ -3651,9 +3664,15 @@ void MainWindow::wireLocalBridge() {
                     return;
                 }
                 ToolCallRequest tc{generateId("mcp_tc"), name, args, QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact))};
-                const auto safety = resolved->customRecord.has_value()
-                                        ? CodexToolRunner::assessCustomToolSafety(*resolved->customRecord, tc, toolApprovalPolicy_, env)
-                                        : CodexToolRunner::assessSafety(tc, ws, toolApprovalPolicy_, env);
+                ToolSafetyAssessment safety;
+                if (resolved->mcpTool.has_value()) {
+                    safety = CodexToolRunner::assessMcpToolSafety(*resolved->mcpTool, resolved->approvalOverride, tc, toolApprovalPolicy_, env);
+                } else if (resolved->customRecord.has_value()) {
+                    safety = CodexToolRunner::assessCustomToolSafety(*resolved->customRecord, tc, toolApprovalPolicy_, env);
+                } else {
+                    safety = CodexToolRunner::assessSafety(tc, ws, toolApprovalPolicy_, env,
+                                                           {QDir(dataDir_).filePath("skills"), QDir(dataDir_).filePath("extensions")});
+                }
                 if (safety.decision == ApprovalDecision::Deny || safety.level == ToolSafetyLevel::HighRisk) {
                     respond(403, {
                         {"ok", false},
@@ -3668,7 +3687,11 @@ void MainWindow::wireLocalBridge() {
                         {"imageCount", r.imageDataUrls.size()}
                     });
                 };
-                if (resolved->customRecord.has_value()) {
+                if (resolved->mcpTool.has_value()) {
+                    McpClientManager::instance().callTool(
+                        storage_.get(), resolved->mcpTool->serverId, resolved->mcpTool->toolName,
+                        args, ws, dataDir_, onDone, 90000);
+                } else if (resolved->customRecord.has_value()) {
                     bridgeToolRunner_->executeCustomTool(*resolved->customRecord, args, ws, onDone, env);
                 } else {
                     bridgeToolRunner_->execute(tc, ws, onDone, env);
@@ -3679,19 +3702,51 @@ void MainWindow::wireLocalBridge() {
             return;
         }
 
-        // 13. External MCP Server Connections stored in AgentFlowHarness
+        // 13. External MCP Server Connections & Skill/Extension Installer
         if (method == "POST" && path == "/api/mcp-servers") {
             const QString act = body.value("action").toString("list").trimmed().toLower();
-            auto servers = loadMcpServers(storage_.get());
+            auto servers = McpClientManager::loadServers(storage_.get());
             if (act == "list") {
                 QJsonArray arr;
                 for (const auto& s : servers) {
+                    const auto cached = McpClientManager::loadCachedTools(storage_.get(), s.id);
+                    const auto rt = McpClientManager::instance().runtimeState(s.id);
                     arr.append(QJsonObject{
                         {"id", s.id}, {"name", s.name}, {"transport", s.transport},
-                        {"commandOrUrl", s.commandOrUrl}, {"args", s.args}, {"enabled", s.enabled}
+                        {"commandOrUrl", s.commandOrUrl}, {"args", s.args}, {"cwd", s.cwd},
+                        {"hasEnv", !s.envJson.trimmed().isEmpty()},
+                        {"hasHeaders", !s.headersJson.trimmed().isEmpty()},
+                        {"sourceUrl", s.sourceUrl}, {"approvalOverride", s.approvalOverride},
+                        {"enabled", s.enabled},
+                        {"cachedToolCount", static_cast<int>(cached.size())},
+                        {"runtimeStatus", rt.status}, {"lastError", rt.lastError}
                     });
                 }
                 respond(200, {{"ok", true}, {"servers", arr}});
+                return;
+            }
+            if (act == "list_tools") {
+                const QString idOrName = body.value("id").toString(body.value("name").toString()).trimmed();
+                const QString kw = body.value("query").toString().trimmed().toLower();
+                QString targetId = idOrName;
+                for (const auto& s : servers) {
+                    if (s.id == idOrName || s.name.compare(idOrName, Qt::CaseInsensitive) == 0) {
+                        targetId = s.id;
+                        break;
+                    }
+                }
+                const auto cached = McpClientManager::loadCachedTools(storage_.get(), targetId);
+                QJsonArray arr;
+                for (const auto& t : cached) {
+                    if (!kw.isEmpty() && !(t.toolName + " " + t.description + " " + t.qualifiedName).toLower().contains(kw)) continue;
+                    arr.append(QJsonObject{
+                        {"serverId", t.serverId}, {"serverName", t.serverName},
+                        {"toolName", t.toolName}, {"qualifiedName", t.qualifiedName},
+                        {"description", t.description}, {"safetyLevel", t.safetyLevel},
+                        {"inputSchema", t.inputSchema}
+                    });
+                }
+                respond(200, {{"ok", true}, {"count", arr.size()}, {"tools", arr}});
                 return;
             }
             if (act == "save") {
@@ -3699,9 +3754,14 @@ void MainWindow::wireLocalBridge() {
                 cfg.id = body.value("id").toString().trimmed();
                 if (cfg.id.isEmpty()) cfg.id = generateId("mcp");
                 cfg.name = body.value("name").toString().trimmed();
-                cfg.transport = body.value("transport").toString("stdio").trimmed();
+                cfg.transport = body.value("transport").toString("stdio").trimmed().toLower();
                 cfg.commandOrUrl = body.value("commandOrUrl").toString().trimmed();
                 cfg.args = body.value("args").toString().trimmed();
+                cfg.argsList = McpClientManager::splitShellArgs(cfg.args);
+                cfg.cwd = body.value("cwd").toString().trimmed();
+                cfg.envJson = body.value("envJson").toString().trimmed();
+                cfg.headersJson = body.value("headersJson").toString().trimmed();
+                cfg.approvalOverride = body.value("approvalOverride").toString("inherit").trimmed().toLower();
                 cfg.enabled = body.value("enabled").toBool(true);
                 if (cfg.name.isEmpty() || cfg.commandOrUrl.isEmpty()) {
                     respond(400, {{"ok", false}, {"error", "name and commandOrUrl are required"}});
@@ -3709,10 +3769,17 @@ void MainWindow::wireLocalBridge() {
                 }
                 bool updated = false;
                 for (auto& ex : servers) {
-                    if (ex.id == cfg.id) { ex = cfg; updated = true; break; }
+                    if (ex.id == cfg.id) {
+                        if (!body.contains("envJson")) cfg.envJson = ex.envJson;
+                        if (!body.contains("headersJson")) cfg.headersJson = ex.headersJson;
+                        if (!body.contains("sourceUrl")) cfg.sourceUrl = ex.sourceUrl;
+                        ex = cfg;
+                        updated = true;
+                        break;
+                    }
                 }
                 if (!updated) servers.push_back(cfg);
-                saveMcpServers(storage_.get(), servers);
+                McpClientManager::saveServers(storage_.get(), servers);
                 if (toolLibrary_) toolLibrary_->refreshLibrary();
                 respond(200, {{"ok", true}, {"id", cfg.id}, {"name", cfg.name}});
                 return;
@@ -3720,25 +3787,177 @@ void MainWindow::wireLocalBridge() {
             if (act == "toggle") {
                 const QString id = body.value("id").toString().trimmed();
                 bool found = false;
+                bool nextEnabled = true;
                 for (auto& ex : servers) {
-                    if (ex.id == id) { ex.enabled = body.value("enabled").toBool(!ex.enabled); found = true; break; }
+                    if (ex.id == id) {
+                        nextEnabled = body.value("enabled").toBool(!ex.enabled);
+                        ex.enabled = nextEnabled;
+                        found = true;
+                        break;
+                    }
                 }
                 if (!found) { respond(404, {{"ok", false}, {"error", "MCP server not found"}}); return; }
-                saveMcpServers(storage_.get(), servers);
+                if (!nextEnabled) McpClientManager::instance().disconnectServer(id);
+                McpClientManager::saveServers(storage_.get(), servers);
                 if (toolLibrary_) toolLibrary_->refreshLibrary();
-                respond(200, {{"ok", true}, {"id", id}});
+                respond(200, {{"ok", true}, {"id", id}, {"enabled", nextEnabled}});
                 return;
             }
             if (act == "delete") {
                 const QString id = body.value("id").toString().trimmed();
                 const size_t before = servers.size();
+                McpClientManager::instance().disconnectServer(id);
+                McpClientManager::removeCachedToolsForServer(storage_.get(), id);
                 servers.erase(std::remove_if(servers.begin(), servers.end(), [&](const McpServerConfig& s) { return s.id == id; }), servers.end());
-                saveMcpServers(storage_.get(), servers);
+                McpClientManager::saveServers(storage_.get(), servers);
                 if (toolLibrary_) toolLibrary_->refreshLibrary();
                 respond(servers.size() < before ? 200 : 404, {{"ok", servers.size() < before}, {"deletedId", id}});
                 return;
             }
-            respond(400, {{"ok", false}, {"error", "action must be list|save|toggle|delete"}});
+            if (act == "sync_tools") {
+                const QString idOrName = body.value("id").toString(body.value("name").toString()).trimmed();
+                std::optional<McpServerConfig> target;
+                for (const auto& s : servers) {
+                    if (s.id == idOrName || s.name.compare(idOrName, Qt::CaseInsensitive) == 0) { target = s; break; }
+                }
+                if (!target.has_value()) { respond(404, {{"ok", false}, {"error", "MCP server not found"}}); return; }
+                McpClientManager::instance().syncServerTools(storage_.get(), *target, [this, respond](McpSyncResult r) {
+                    if (toolLibrary_) toolLibrary_->refreshLibrary();
+                    respond(r.ok ? 200 : 500, {
+                        {"ok", r.ok}, {"serverId", r.serverId}, {"serverName", r.serverName},
+                        {"serverVersion", r.serverVersion}, {"toolCount", r.toolCount}, {"error", r.error}
+                    });
+                });
+                return;
+            }
+            if (act == "install_json" || act == "install_local") {
+                const bool doSync = body.value("syncTools").toBool(true);
+                ExtensionInspectionResult insp;
+                if (act == "install_json") {
+                    const QJsonValue jv = body.value("json");
+                    const QString raw = jv.isString()
+                                            ? jv.toString()
+                                            : QString::fromUtf8(QJsonDocument(jv.toObject()).toJson(QJsonDocument::Compact));
+                    insp = ExtensionInstaller::parseMcpJsonText(raw, {}, "json");
+                } else {
+                    const QString p = body.value("path").toString().trimmed();
+                    if (QFileInfo(p).isFile() && p.endsWith(".md", Qt::CaseInsensitive)) {
+                        insp.ok = true;
+                        insp.sourceLabel = p;
+                        insp.localDir = QFileInfo(p).absolutePath();
+                        insp.skills.push_back(ExtensionInstaller::parseSkillEntry(p, "待安装"));
+                    } else if (QFileInfo(p).isFile() && p.endsWith(".json", Qt::CaseInsensitive)) {
+                        QFile f(p);
+                        if (f.open(QIODevice::ReadOnly)) {
+                            insp = ExtensionInstaller::parseMcpJsonText(QString::fromUtf8(f.readAll()), QFileInfo(p).absolutePath(), p);
+                        }
+                    } else {
+                        insp = ExtensionInstaller::inspectLocalDirectory(p, p);
+                    }
+                }
+                if (!insp.ok) { respond(400, {{"ok", false}, {"error", insp.error}}); return; }
+                const auto sum = ExtensionInstaller::installSelected(storage_.get(), dataDir_, insp.mcpServers, insp.skills, insp.sourceLabel);
+                if (toolLibrary_) toolLibrary_->refreshLibrary();
+                if (!sum.ok || !doSync || sum.installedMcpIds.isEmpty()) {
+                    respond(sum.ok ? 200 : 400, {
+                        {"ok", sum.ok}, {"error", sum.error},
+                        {"installedMcpCount", sum.installedMcpCount},
+                        {"installedSkillCount", sum.installedSkillCount},
+                        {"installedMcpIds", QJsonArray::fromStringList(sum.installedMcpIds)},
+                        {"installedMcpNames", QJsonArray::fromStringList(sum.installedMcpNames)},
+                        {"installedSkillNames", QJsonArray::fromStringList(sum.installedSkillNames)},
+                        {"warnings", QJsonArray::fromStringList(insp.warnings)}
+                    });
+                    return;
+                }
+                // Sync first installed MCP server (or all sequentially/in-parallel) and return full telemetry
+                auto rem = std::make_shared<int>(sum.installedMcpIds.size());
+                auto syncResults = std::make_shared<QJsonArray>();
+                const auto latestServers = McpClientManager::loadServers(storage_.get());
+                for (const QString& sid : sum.installedMcpIds) {
+                    std::optional<McpServerConfig> cOpt;
+                    for (const auto& s : latestServers) if (s.id == sid) { cOpt = s; break; }
+                    if (!cOpt.has_value()) { --(*rem); continue; }
+                    McpClientManager::instance().syncServerTools(storage_.get(), *cOpt, [this, respond, rem, syncResults, sum, insp](McpSyncResult r) {
+                        syncResults->append(QJsonObject{
+                            {"serverId", r.serverId}, {"serverName", r.serverName},
+                            {"ok", r.ok}, {"toolCount", r.toolCount}, {"error", r.error}
+                        });
+                        --(*rem);
+                        if (*rem <= 0) {
+                            if (toolLibrary_) toolLibrary_->refreshLibrary();
+                            respond(200, {
+                                {"ok", true},
+                                {"installedMcpCount", sum.installedMcpCount},
+                                {"installedSkillCount", sum.installedSkillCount},
+                                {"installedMcpIds", QJsonArray::fromStringList(sum.installedMcpIds)},
+                                {"installedSkillNames", QJsonArray::fromStringList(sum.installedSkillNames)},
+                                {"syncResults", *syncResults},
+                                {"warnings", QJsonArray::fromStringList(insp.warnings)}
+                            });
+                        }
+                    });
+                }
+                return;
+            }
+            if (act == "install_github") {
+                const QString repo = body.value("repo").toString().trimmed();
+                const bool doSync = body.value("syncTools").toBool(true);
+                if (repo.isEmpty()) { respond(400, {{"ok", false}, {"error", "repo is required"}}); return; }
+                ExtensionInstaller::fetchGitHubAndInspectAsync(storage_.get(), dataDir_, repo, this, [this, respond, doSync](ExtensionInspectionResult insp) {
+                    if (!insp.ok) { respond(400, {{"ok", false}, {"error", insp.error}}); return; }
+                    const auto sum = ExtensionInstaller::installSelected(storage_.get(), dataDir_, insp.mcpServers, insp.skills, insp.sourceLabel);
+                    if (toolLibrary_) toolLibrary_->refreshLibrary();
+                    if (!sum.ok || !doSync || sum.installedMcpIds.isEmpty()) {
+                        respond(sum.ok ? 200 : 400, {
+                            {"ok", sum.ok}, {"repoName", insp.repoName}, {"error", sum.error},
+                            {"installedMcpCount", sum.installedMcpCount},
+                            {"installedSkillCount", sum.installedSkillCount},
+                            {"installedMcpIds", QJsonArray::fromStringList(sum.installedMcpIds)},
+                            {"installedSkillNames", QJsonArray::fromStringList(sum.installedSkillNames)},
+                            {"warnings", QJsonArray::fromStringList(insp.warnings)}
+                        });
+                        return;
+                    }
+                    auto rem = std::make_shared<int>(sum.installedMcpIds.size());
+                    auto syncResults = std::make_shared<QJsonArray>();
+                    const auto latestServers = McpClientManager::loadServers(storage_.get());
+                    for (const QString& sid : sum.installedMcpIds) {
+                        std::optional<McpServerConfig> cOpt;
+                        for (const auto& s : latestServers) if (s.id == sid) { cOpt = s; break; }
+                        if (!cOpt.has_value()) { --(*rem); continue; }
+                        McpClientManager::instance().syncServerTools(storage_.get(), *cOpt, [this, respond, rem, syncResults, sum, insp](McpSyncResult r) {
+                            syncResults->append(QJsonObject{
+                                {"serverId", r.serverId}, {"serverName", r.serverName},
+                                {"ok", r.ok}, {"toolCount", r.toolCount}, {"error", r.error}
+                            });
+                            --(*rem);
+                            if (*rem <= 0) {
+                                if (toolLibrary_) toolLibrary_->refreshLibrary();
+                                respond(200, {
+                                    {"ok", true}, {"repoName", insp.repoName},
+                                    {"installedMcpCount", sum.installedMcpCount},
+                                    {"installedSkillCount", sum.installedSkillCount},
+                                    {"installedMcpIds", QJsonArray::fromStringList(sum.installedMcpIds)},
+                                    {"installedSkillNames", QJsonArray::fromStringList(sum.installedSkillNames)},
+                                    {"syncResults", *syncResults},
+                                    {"warnings", QJsonArray::fromStringList(insp.warnings)}
+                                });
+                            }
+                        });
+                    }
+                });
+                return;
+            }
+            if (act == "uninstall_skill") {
+                const QString p = body.value("path").toString().trimmed();
+                QString err;
+                const bool ok = ExtensionInstaller::uninstallSkill(dataDir_, p, &err);
+                if (ok && toolLibrary_) toolLibrary_->refreshLibrary();
+                respond(ok ? 200 : 400, {{"ok", ok}, {"error", err}});
+                return;
+            }
+            respond(400, {{"ok", false}, {"error", "action must be list|list_tools|save|toggle|delete|sync_tools|install_github|install_json|install_local|uninstall_skill"}});
             return;
         }
 

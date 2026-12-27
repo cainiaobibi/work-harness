@@ -1,4 +1,6 @@
 #include "ui/Dialogs.h"
+#include "core/ExtensionInstaller.h"
+#include "core/McpClient.h"
 #include "core/PluginExporter.h"
 #include "core/Templates.h"
 #include "ui/CleanMenu.h"
@@ -727,24 +729,7 @@ static void applyWinDarkTitleBarIfDark(QWidget* w, bool dark) {
 }
 
 static SkillEntry parseSkillFile(const QString& skillMdPath, const QString& sourceLabel) {
-    SkillEntry s;
-    s.filePath = QDir::cleanPath(skillMdPath);
-    s.source = sourceLabel;
-    const QFileInfo fi(s.filePath);
-    s.name = fi.dir().dirName();
-
-    QFile f(s.filePath);
-    if (f.open(QIODevice::ReadOnly)) {
-        const QString head = QString::fromUtf8(f.read(2048));
-        static const QRegularExpression reName(R"RX((?:^|\n)name:\s*["']?([^\r\n"']+)["']?)RX");
-        static const QRegularExpression reDesc(R"RX((?:^|\n)description:\s*["']?([^\r\n"']+)["']?)RX");
-        const auto mn = reName.match(head);
-        if (mn.hasMatch() && !mn.captured(1).trimmed().isEmpty()) s.name = mn.captured(1).trimmed();
-        const auto md = reDesc.match(head);
-        if (md.hasMatch()) s.description = md.captured(1).trimmed();
-    }
-    if (s.description.isEmpty()) s.description = QDir::toNativeSeparators(s.filePath);
-    return s;
+    return ExtensionInstaller::parseSkillEntry(skillMdPath, sourceLabel);
 }
 
 std::vector<SkillEntry> discoverAvailableSkills(const QString& workspaceRoot, const QString& appDataDir) {
@@ -766,19 +751,19 @@ std::vector<SkillEntry> discoverAvailableSkills(const QString& workspaceRoot, co
         }
     };
 
+    // Prioritize user-installed skills in <dataDir>/skills so provenance & 1-click uninstall stay authoritative
+    if (!appDataDir.trimmed().isEmpty()) {
+        scanSkillsDir(QDir(appDataDir).filePath("skills"), "已安装");
+    }
     if (!workspaceRoot.trimmed().isEmpty()) {
         scanSkillsDir(QDir(workspaceRoot).filePath(".agents/skills"), "工作区");
         scanSkillsDir(QDir(workspaceRoot).filePath("skills"), "工作区");
-        // Plugin skills inside workspace/.agents/plugins/*/skills/*
         QDir plugDir(QDir(workspaceRoot).filePath(".agents/plugins"));
         if (plugDir.exists()) {
             for (const QFileInfo& pSub : plugDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
                 scanSkillsDir(QDir(pSub.absoluteFilePath()).filePath("skills"), "插件");
             }
         }
-    }
-    if (!appDataDir.trimmed().isEmpty()) {
-        scanSkillsDir(QDir(appDataDir).filePath("skills"), "内置");
     }
     const QString home = QDir::homePath();
     scanSkillsDir(QDir(home).filePath(".agents/skills"), "全局");
@@ -787,39 +772,11 @@ std::vector<SkillEntry> discoverAvailableSkills(const QString& workspaceRoot, co
 }
 
 std::vector<McpServerConfig> loadMcpServers(Storage* storage) {
-    std::vector<McpServerConfig> out;
-    if (!storage) return out;
-    const QString raw = storage->getSetting("mcp_servers_json", "[]");
-    const QJsonArray arr = QJsonDocument::fromJson(raw.toUtf8()).array();
-    for (const QJsonValue& v : arr) {
-        const QJsonObject o = v.toObject();
-        McpServerConfig c;
-        c.id = o.value("id").toString();
-        if (c.id.isEmpty()) c.id = generateId("mcp");
-        c.name = o.value("name").toString();
-        c.transport = o.value("transport").toString("stdio");
-        c.commandOrUrl = o.value("commandOrUrl").toString();
-        c.args = o.value("args").toString();
-        c.enabled = o.value("enabled").toBool(true);
-        if (!c.name.trimmed().isEmpty()) out.push_back(std::move(c));
-    }
-    return out;
+    return McpClientManager::loadServers(storage);
 }
 
 void saveMcpServers(Storage* storage, const std::vector<McpServerConfig>& servers) {
-    if (!storage) return;
-    QJsonArray arr;
-    for (const auto& c : servers) {
-        arr.append(QJsonObject{
-            {"id", c.id},
-            {"name", c.name},
-            {"transport", c.transport},
-            {"commandOrUrl", c.commandOrUrl},
-            {"args", c.args},
-            {"enabled", c.enabled}
-        });
-    }
-    storage->setSetting("mcp_servers_json", QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
+    McpClientManager::saveServers(storage, servers);
 }
 
 // ==================== MentionPickerDialog (@ Quick Context Picker) ====================
@@ -966,7 +923,7 @@ McpManagerDialog::McpManagerDialog(const ThemePalette& th, Storage* storage, QWi
     : QDialog(parent), theme_(th), storage_(storage) {
     setWindowTitle("连接与 MCP 服务器管理");
     setModal(true);
-    resize(740, 440);
+    resize(800, 540);
     applyWinDarkTitleBarIfDark(this, th.dark);
     setStyleSheet(QString("QDialog { background:%1; color:%2; }").arg(th.surface.name(), th.inkPrimary.name()));
 
@@ -974,7 +931,7 @@ McpManagerDialog::McpManagerDialog(const ThemePalette& th, Storage* storage, QWi
     root->setContentsMargins(18, 16, 18, 16);
     root->setSpacing(12);
 
-    auto* sub = new QLabel("配置外部 MCP 服务器（stdio 本地命令或 HTTP/SSE 端点）；已启用的连接会注入当前智能体的工具上下文，并在「+ → 浏览器与连接」中随时开关。", this);
+    auto* sub = new QLabel("配置外部 MCP 服务器（本地 stdio 命令或远程 Streamable HTTP/SSE 端点）；环境变量与 HTTP Headers 使用 Windows DPAPI 加密落盘，同步后的工具会进入零预载工具库供智能体按需自查调用。", this);
     sub->setWordWrap(true);
     sub->setStyleSheet(QString("font-size:12px; color:%1;").arg(th.inkSecondary.name()));
     root->addWidget(sub);
@@ -1007,26 +964,55 @@ McpManagerDialog::McpManagerDialog(const ThemePalette& th, Storage* storage, QWi
     auto* formBox = new QFrame(this);
     formBox->setStyleSheet(QString("QFrame { background:%1; border:1px solid %2; border-radius:10px; }").arg(th.surfaceSubtle.name(), th.border.name()));
     auto* fl = new QFormLayout(formBox);
-    fl->setContentsMargins(16, 16, 16, 16);
-    fl->setSpacing(10);
+    fl->setContentsMargins(16, 14, 16, 14);
+    fl->setSpacing(9);
 
     nameEd_ = new QLineEdit(formBox);
-    nameEd_->setPlaceholderText("如：filesystem / github / moshu-kb");
+    nameEd_->setPlaceholderText("如：rea / filesystem / github");
     transportCombo_ = new QComboBox(formBox);
     transportCombo_->addItem("stdio（本地命令启动）", "stdio");
-    transportCombo_->addItem("http（远程 HTTP / SSE URL）", "http");
+    transportCombo_->addItem("http（Streamable HTTP / SSE）", "http");
     targetEd_ = new QLineEdit(formBox);
-    targetEd_->setPlaceholderText("如：npx / python / http://127.0.0.1:8000/mcp");
+    targetEd_->setPlaceholderText("如：npx / python / uvx / http://127.0.0.1:8000/mcp");
     argsEd_ = new QLineEdit(formBox);
-    argsEd_->setPlaceholderText("可选参数，如：-y @modelcontextprotocol/server-filesystem D:\\工作区");
+    argsEd_->setPlaceholderText("如：-y rea-agents@7.1.0 mcp");
+    cwdEd_ = new QLineEdit(formBox);
+    cwdEd_->setPlaceholderText("可选工作目录（留空则继承默认）");
+
+    envOrHeadersLbl_ = new QLabel("环境变量 JSON：", formBox);
+    envOrHeadersEd_ = new QPlainTextEdit(formBox);
+    envOrHeadersEd_->setFixedHeight(78);
+    envOrHeadersEd_->setPlaceholderText("可选 JSON 对象，例如：{\"GITHUB_TOKEN\": \"...\"}（DPAPI 加密存储）");
+    envOrHeadersEd_->setStyleSheet(QString(
+        "QPlainTextEdit { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:6px 8px; "
+        "font-family:'Cascadia Mono','Consolas',monospace; font-size:11.5px; }"
+    ).arg(th.surface.name(), th.inkPrimary.name(), th.border.name()));
+
+    connect(transportCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        const bool isHttp = (idx == 1);
+        argsEd_->setEnabled(!isHttp);
+        cwdEd_->setEnabled(!isHttp);
+        envOrHeadersLbl_->setText(isHttp ? "HTTP Headers：" : "环境变量 JSON：");
+        envOrHeadersEd_->setPlaceholderText(isHttp
+                                                ? "可选 JSON 对象，例如：{\"Authorization\": \"Bearer ...\"}（DPAPI 加密存储）"
+                                                : "可选 JSON 对象，例如：{\"API_KEY\": \"...\"}（DPAPI 加密存储）");
+    });
+
     enabledChk_ = new QCheckBox("启用此 MCP 连接", formBox);
     enabledChk_->setChecked(true);
+
+    syncStatusLbl_ = new QLabel("", formBox);
+    syncStatusLbl_->setWordWrap(true);
+    syncStatusLbl_->setStyleSheet(QString("font-size:11.5px; color:%1; border:none; background:transparent;").arg(th.inkSecondary.name()));
 
     fl->addRow("连接名称：", nameEd_);
     fl->addRow("传输协议：", transportCombo_);
     fl->addRow("命令或 URL：", targetEd_);
     fl->addRow("启动参数：", argsEd_);
+    fl->addRow("工作目录：", cwdEd_);
+    fl->addRow(envOrHeadersLbl_, envOrHeadersEd_);
     fl->addRow("", enabledChk_);
+    fl->addRow("", syncStatusLbl_);
 
     auto* fActs = new QHBoxLayout();
     auto* delBtn = new QPushButton("删除", formBox);
@@ -1034,6 +1020,8 @@ McpManagerDialog::McpManagerDialog(const ThemePalette& th, Storage* storage, QWi
     delBtn->setCursor(Qt::PointingHandCursor);
     connect(delBtn, &QPushButton::clicked, this, [this]() {
         if (editingId_.isEmpty()) return;
+        McpClientManager::instance().disconnectServer(editingId_);
+        McpClientManager::removeCachedToolsForServer(storage_, editingId_);
         servers_.erase(std::remove_if(servers_.begin(), servers_.end(),
                                       [this](const McpServerConfig& c) { return c.id == editingId_; }),
                        servers_.end());
@@ -1042,38 +1030,80 @@ McpManagerDialog::McpManagerDialog(const ThemePalette& th, Storage* storage, QWi
         resetForm();
     });
 
-    auto* saveBtn = new QPushButton("保存连接", formBox);
-    saveBtn->setFixedHeight(30);
-    saveBtn->setCursor(Qt::PointingHandCursor);
-    saveBtn->setStyleSheet(QString("QPushButton { background:%1; color:%2; border:none; border-radius:7px; padding:0 14px; font-weight:600; }")
-                               .arg(th.primaryBtnBg.name(), th.primaryBtnFg.name()));
-    connect(saveBtn, &QPushButton::clicked, this, [this]() {
+    auto persistForm = [this]() -> std::optional<McpServerConfig> {
         const QString nm = nameEd_->text().trimmed();
         const QString tgt = targetEd_->text().trimmed();
         if (nm.isEmpty() || tgt.isEmpty()) {
             QMessageBox::warning(this, "提示", "请填写连接名称以及命令或 URL。");
-            return;
+            return std::nullopt;
         }
-        McpServerConfig cfg;
-        cfg.id = editingId_.isEmpty() ? generateId("mcp") : editingId_;
-        cfg.name = nm;
-        cfg.transport = transportCombo_->currentData().toString();
-        cfg.commandOrUrl = tgt;
-        cfg.args = argsEd_->text().trimmed();
-        cfg.enabled = enabledChk_->isChecked();
-
+        const QString extraRaw = envOrHeadersEd_->toPlainText().trimmed();
+        if (!extraRaw.isEmpty()) {
+            const QJsonDocument d = QJsonDocument::fromJson(extraRaw.toUtf8());
+            if (!d.isObject()) {
+                QMessageBox::warning(this, "JSON 格式错误", "环境变量 / Headers 必须是合法的 JSON 对象（例如 {\"KEY\": \"VALUE\"}）。");
+                return std::nullopt;
+            }
+        }
+        McpServerConfig cfg = buildConfigFromForm();
         bool updated = false;
         for (auto& existing : servers_) {
-            if (existing.id == cfg.id) { existing = cfg; updated = true; break; }
+            if (existing.id == cfg.id) {
+                cfg.sourceUrl = existing.sourceUrl;
+                cfg.installDir = existing.installDir;
+                cfg.approvalOverride = existing.approvalOverride;
+                existing = cfg;
+                updated = true;
+                break;
+            }
         }
         if (!updated) servers_.push_back(cfg);
         editingId_ = cfg.id;
         saveMcpServers(storage_, servers_);
         reloadList();
+        return cfg;
+    };
+
+    syncBtn_ = new QPushButton("连接并同步工具", formBox);
+    syncBtn_->setFixedHeight(30);
+    syncBtn_->setCursor(Qt::PointingHandCursor);
+    syncBtn_->setStyleSheet(QString("QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:7px; padding:0 12px; font-size:12px; } QPushButton:hover { background:%4; }")
+                                .arg(th.surface.name(), th.inkPrimary.name(), th.borderStrong.name(), th.surfaceHover.name()));
+    connect(syncBtn_, &QPushButton::clicked, this, [this, persistForm]() {
+        const auto saved = persistForm();
+        if (!saved.has_value()) return;
+        syncBtn_->setEnabled(false);
+        syncStatusLbl_->setText("正在握手并拉取 MCP tools/list…");
+        QPointer<McpManagerDialog> guard(this);
+        McpClientManager::instance().syncServerTools(storage_, *saved, [guard](McpSyncResult r) {
+            if (!guard) return;
+            guard->syncBtn_->setEnabled(true);
+            if (r.ok) {
+                guard->syncStatusLbl_->setText(
+                    QString("✓ 连接成功！已同步并缓存 %1 个工具%2（零预载按需激活）")
+                        .arg(r.toolCount)
+                        .arg(r.serverVersion.isEmpty() ? QString() : QString(" · v%1").arg(r.serverVersion)));
+                guard->reloadList();
+            } else {
+                guard->syncStatusLbl_->setText(QString("× 连接失败：%1").arg(r.error));
+            }
+        });
+    });
+
+    auto* saveBtn = new QPushButton("保存连接", formBox);
+    saveBtn->setFixedHeight(30);
+    saveBtn->setCursor(Qt::PointingHandCursor);
+    saveBtn->setStyleSheet(QString("QPushButton { background:%1; color:%2; border:none; border-radius:7px; padding:0 14px; font-weight:600; }")
+                               .arg(th.primaryBtnBg.name(), th.primaryBtnFg.name()));
+    connect(saveBtn, &QPushButton::clicked, this, [this, persistForm]() {
+        if (persistForm().has_value()) {
+            syncStatusLbl_->setText("✓ 已保存连接配置。");
+        }
     });
 
     fActs->addWidget(delBtn);
     fActs->addStretch(1);
+    fActs->addWidget(syncBtn_);
     fActs->addWidget(saveBtn);
     fl->addRow("", fActs);
     body->addWidget(formBox, 3);
@@ -1096,21 +1126,49 @@ McpManagerDialog::McpManagerDialog(const ThemePalette& th, Storage* storage, QWi
     }
 }
 
+McpServerConfig McpManagerDialog::buildConfigFromForm() const {
+    McpServerConfig cfg;
+    cfg.id = editingId_.isEmpty() ? generateId("mcp") : editingId_;
+    cfg.name = nameEd_->text().trimmed();
+    cfg.transport = transportCombo_->currentData().toString();
+    cfg.commandOrUrl = targetEd_->text().trimmed();
+    cfg.args = argsEd_->text().trimmed();
+    cfg.argsList = McpClientManager::splitShellArgs(cfg.args);
+    cfg.cwd = cwdEd_->text().trimmed();
+    if (cfg.transport == "http") {
+        cfg.headersJson = envOrHeadersEd_->toPlainText().trimmed();
+    } else {
+        cfg.envJson = envOrHeadersEd_->toPlainText().trimmed();
+    }
+    cfg.enabled = enabledChk_->isChecked();
+    return cfg;
+}
+
 void McpManagerDialog::reloadList() {
     servers_ = loadMcpServers(storage_);
     listWidget_->clear();
     for (const auto& s : servers_) {
-        listWidget_->addItem(QString("%1 %2 (%3)").arg(s.enabled ? "●" : "○", s.name, s.transport));
+        const int toolCnt = static_cast<int>(McpClientManager::loadCachedTools(storage_, s.id).size());
+        listWidget_->addItem(QString("%1 %2 (%3 · %4 工具)").arg(s.enabled ? "●" : "○", s.name, s.transport).arg(toolCnt));
     }
 }
 
 void McpManagerDialog::loadForm(const McpServerConfig& cfg) {
     editingId_ = cfg.id;
     nameEd_->setText(cfg.name);
-    transportCombo_->setCurrentIndex(cfg.transport == "http" ? 1 : 0);
+    const bool isHttp = (cfg.transport == "http");
+    transportCombo_->setCurrentIndex(isHttp ? 1 : 0);
     targetEd_->setText(cfg.commandOrUrl);
     argsEd_->setText(cfg.args);
+    cwdEd_->setText(cfg.cwd);
+    envOrHeadersEd_->setPlainText(isHttp ? cfg.headersJson : cfg.envJson);
     enabledChk_->setChecked(cfg.enabled);
+    const int toolCnt = static_cast<int>(McpClientManager::loadCachedTools(storage_, cfg.id).size());
+    syncStatusLbl_->setText(toolCnt > 0
+                                ? QString("当前已缓存 %1 个工具%2")
+                                      .arg(toolCnt)
+                                      .arg(cfg.sourceUrl.isEmpty() ? QString() : QString(" · 来源：%1").arg(cfg.sourceUrl))
+                                : QString("尚未同步工具列表，可点击「连接并同步工具」自动发现。"));
 }
 
 void McpManagerDialog::resetForm() {
@@ -1119,8 +1177,365 @@ void McpManagerDialog::resetForm() {
     transportCombo_->setCurrentIndex(0);
     targetEd_->clear();
     argsEd_->clear();
+    cwdEd_->clear();
+    envOrHeadersEd_->clear();
     enabledChk_->setChecked(true);
+    syncStatusLbl_->clear();
     nameEd_->setFocus();
+}
+
+// ==================== ExtensionInstallDialog ====================
+ExtensionInstallDialog::ExtensionInstallDialog(const ThemePalette& th,
+                                               Storage* storage,
+                                               const QString& dataDir,
+                                               int initialTab,
+                                               QWidget* parent)
+    : QDialog(parent), theme_(th), storage_(storage), dataDir_(dataDir) {
+    setWindowTitle("安装 MCP / Skill 扩展");
+    setModal(true);
+    resize(780, 590);
+    applyWinDarkTitleBarIfDark(this, th.dark);
+    setStyleSheet(QString(
+        "QDialog { background:%1; color:%2; }"
+        "QLabel { color:%2; background:transparent; }"
+        "QLineEdit, QPlainTextEdit { background:%3; color:%2; border:1px solid %4; border-radius:8px; padding:6px 10px; font-size:12px; }"
+        "QLineEdit:focus, QPlainTextEdit:focus { border-color:%5; }"
+    ).arg(th.surface.name(), th.inkPrimary.name(), th.surfaceSubtle.name(), th.border.name(), th.borderHover.name()));
+
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(20, 16, 20, 16);
+    root->setSpacing(12);
+
+    auto* hdrTitle = new QLabel("安装外部 MCP 服务器、Skill 技能或 GitHub 插件包", this);
+    hdrTitle->setStyleSheet(QString("font-size:15.5px; font-weight:700; color:%1;").arg(th.inkPrimary.name()));
+    auto* hdrSub = new QLabel("支持 GitHub 仓库（如 morluto/rea）、标准 mcp.json / server.json 配置、本地插件目录或单个 SKILL.md；安装的 MCP 工具自动接入零预载按需工具库，即使 200+ 工具也不会撑爆上下文。", this);
+    hdrSub->setWordWrap(true);
+    hdrSub->setStyleSheet(QString("font-size:11.5px; color:%1;").arg(th.inkSecondary.name()));
+    root->addWidget(hdrTitle);
+    root->addWidget(hdrSub);
+
+    tabs_ = new QTabWidget(this);
+    tabs_->setStyleSheet(QString(
+        "QTabWidget::pane { background:%1; border:1px solid %2; border-radius:10px; padding:12px; }"
+        "QTabBar::tab { background:transparent; color:%3; padding:7px 14px; font-size:12px; font-weight:500; border-top-left-radius:8px; border-top-right-radius:8px; }"
+        "QTabBar::tab:selected { background:%1; color:%4; font-weight:600; border:1px solid %2; border-bottom:none; }"
+    ).arg(th.surfaceSubtle.name(), th.border.name(), th.inkSecondary.name(), th.inkPrimary.name()));
+
+    // Tab 1: GitHub Repository
+    auto* ghTab = new QWidget(tabs_);
+    auto* ghl = new QVBoxLayout(ghTab);
+    ghl->setContentsMargins(4, 4, 4, 4);
+    ghl->setSpacing(8);
+    auto* ghHint = new QLabel("输入 GitHub 仓库地址或 owner/repo（自动识别 mcp.json / .mcp.json / server.json / .claude-plugin / .codex-plugin / skills/*/SKILL.md）：", ghTab);
+    ghHint->setWordWrap(true);
+    ghHint->setStyleSheet(QString("font-size:11.5px; color:%1;").arg(th.inkSecondary.name()));
+    ghl->addWidget(ghHint);
+
+    auto* ghRow = new QHBoxLayout();
+    ghRow->setSpacing(8);
+    ghRepoEd_ = new QLineEdit(ghTab);
+    ghRepoEd_->setPlaceholderText("例如：https://github.com/morluto/rea 或 owner/repo");
+    ghRepoEd_->setFixedHeight(34);
+    ghFetchBtn_ = new QPushButton("获取并解析仓库", ghTab);
+    ghFetchBtn_->setFixedHeight(34);
+    ghFetchBtn_->setCursor(Qt::PointingHandCursor);
+    ghFetchBtn_->setStyleSheet(QString(
+        "QPushButton { background:%1; color:%2; border:none; border-radius:8px; padding:0 16px; font-size:12px; font-weight:600; }"
+        "QPushButton:hover { background:%3; }"
+    ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name()));
+    ghRow->addWidget(ghRepoEd_, 1);
+    ghRow->addWidget(ghFetchBtn_);
+    ghl->addLayout(ghRow);
+
+    auto* ghExRow = new QHBoxLayout();
+    ghExRow->setSpacing(6);
+    auto* exLbl = new QLabel("格式示例：", ghTab);
+    exLbl->setStyleSheet(QString("font-size:11px; color:%1;").arg(th.inkMuted.name()));
+    ghExRow->addWidget(exLbl);
+    for (const QString& ex : QStringList{"https://github.com/morluto/rea", "modelcontextprotocol/servers"}) {
+        auto* exBtn = new QPushButton(ex, ghTab);
+        exBtn->setFixedHeight(23);
+        exBtn->setCursor(Qt::PointingHandCursor);
+        exBtn->setStyleSheet(QString(
+            "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:6px; padding:0 8px; font-size:11px; }"
+            "QPushButton:hover { border-color:%4; color:%5; }"
+        ).arg(th.surface.name(), th.inkSecondary.name(), th.border.name(), th.borderHover.name(), th.inkPrimary.name()));
+        connect(exBtn, &QPushButton::clicked, this, [this, ex]() { ghRepoEd_->setText(ex); });
+        ghExRow->addWidget(exBtn);
+    }
+    ghExRow->addStretch(1);
+    ghl->addLayout(ghExRow);
+    ghl->addStretch(1);
+    tabs_->addTab(ghTab, "从 GitHub 仓库安装");
+
+    connect(ghFetchBtn_, &QPushButton::clicked, this, [this]() {
+        const QString repo = ghRepoEd_->text().trimmed();
+        if (repo.isEmpty()) {
+            statusLbl_->setText("请先输入 GitHub 仓库 URL 或 owner/repo。");
+            return;
+        }
+        ghFetchBtn_->setEnabled(false);
+        installBtn_->setEnabled(false);
+        statusLbl_->setText(QString("正在拉取并解析 %1 …（大仓库首次拉取约需 5~30 秒）").arg(repo));
+        previewList_->clear();
+        QPointer<ExtensionInstallDialog> guard(this);
+        ExtensionInstaller::fetchGitHubAndInspectAsync(storage_, dataDir_, repo, this, [guard](ExtensionInspectionResult res) {
+            if (!guard) return;
+            guard->ghFetchBtn_->setEnabled(true);
+            guard->populatePreview(res);
+        });
+    });
+
+    // Tab 2: Paste MCP JSON
+    auto* jsonTab = new QWidget(tabs_);
+    auto* jtl = new QVBoxLayout(jsonTab);
+    jtl->setContentsMargins(4, 4, 4, 4);
+    jtl->setSpacing(8);
+    jsonEd_ = new QPlainTextEdit(jsonTab);
+    jsonEd_->setFixedHeight(112);
+    jsonEd_->setStyleSheet(QString(
+        "QPlainTextEdit { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:7px 9px; "
+        "font-family:'Cascadia Mono','Consolas',monospace; font-size:11.5px; }"
+    ).arg(th.surface.name(), th.inkPrimary.name(), th.border.name()));
+    jsonEd_->setPlaceholderText(
+        "粘贴任意 mcp.json / Claude / Cursor / Antigravity mcpServers 或 server.json，例如：\n"
+        "{\n"
+        "  \"mcpServers\": {\n"
+        "    \"rea\": { \"command\": \"npx\", \"args\": [\"-y\", \"rea-agents@7.1.0\", \"mcp\"] }\n"
+        "  }\n"
+        "}");
+    jtl->addWidget(jsonEd_);
+    jsonParseBtn_ = new QPushButton("解析 JSON 配置", jsonTab);
+    jsonParseBtn_->setFixedHeight(30);
+    jsonParseBtn_->setCursor(Qt::PointingHandCursor);
+    jsonParseBtn_->setStyleSheet(QString(
+        "QPushButton { background:%1; color:%2; border:none; border-radius:8px; padding:0 14px; font-size:12px; font-weight:600; }"
+        "QPushButton:hover { background:%3; }"
+    ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name()));
+    connect(jsonParseBtn_, &QPushButton::clicked, this, [this]() {
+        const auto res = ExtensionInstaller::parseMcpJsonText(jsonEd_->toPlainText(), {}, "json");
+        populatePreview(res);
+    });
+    jtl->addWidget(jsonParseBtn_, 0, Qt::AlignRight);
+    tabs_->addTab(jsonTab, "粘贴 MCP JSON");
+
+    // Tab 3: Local Folder / SKILL.md / mcp_config.json
+    auto* locTab = new QWidget(tabs_);
+    auto* ltl = new QVBoxLayout(locTab);
+    ltl->setContentsMargins(4, 6, 4, 6);
+    ltl->setSpacing(10);
+    auto* lHint = new QLabel("从本机已有仓库/插件目录批量扫描 MCP 与 Skill，或直接导入单个 SKILL.md / mcp_config.json 文件：", locTab);
+    lHint->setWordWrap(true);
+    lHint->setStyleSheet(QString("font-size:11.5px; color:%1;").arg(th.inkSecondary.name()));
+    ltl->addWidget(lHint);
+
+    auto* lRow = new QHBoxLayout();
+    lRow->setSpacing(8);
+    auto makeLocalBtn = [&](const QString& text, IconId icon) {
+        auto* b = new QPushButton("  " + text, locTab);
+        b->setFixedHeight(36);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setIcon(renderVectorIcon(icon, th.inkPrimary, 14));
+        b->setStyleSheet(QString(
+            "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:0 14px; font-size:12px; font-weight:500; }"
+            "QPushButton:hover { background:%4; border-color:%5; }"
+        ).arg(th.surface.name(), th.inkPrimary.name(), th.borderStrong.name(), th.surfaceHover.name(), th.borderHover.name()));
+        lRow->addWidget(b);
+        return b;
+    };
+    auto* pickDirBtn = makeLocalBtn("选择本地插件 / 仓库目录…", IconId::Folder);
+    auto* pickSkillBtn = makeLocalBtn("导入单个 SKILL.md…", IconId::Zap);
+    auto* pickJsonBtn = makeLocalBtn("导入 mcp.json 文件…", IconId::Plug);
+    lRow->addStretch(1);
+    ltl->addLayout(lRow);
+    ltl->addStretch(1);
+    tabs_->addTab(locTab, "本地目录 / 文件导入");
+
+    connect(pickDirBtn, &QPushButton::clicked, this, [this]() {
+        const QString dir = QFileDialog::getExistingDirectory(this, "选择包含 MCP 或 Skill 的本地目录", dataDir_);
+        if (dir.isEmpty()) return;
+        populatePreview(ExtensionInstaller::inspectLocalDirectory(dir, dir));
+    });
+    connect(pickSkillBtn, &QPushButton::clicked, this, [this]() {
+        const QString fp = QFileDialog::getOpenFileName(this, "选择 SKILL.md 文件", QDir::homePath(), "Skill Markdown (SKILL.md *.md);;All Files (*)");
+        if (fp.isEmpty()) return;
+        ExtensionInspectionResult res;
+        res.ok = true;
+        res.sourceLabel = fp;
+        res.localDir = QFileInfo(fp).absolutePath();
+        res.skills.push_back(ExtensionInstaller::parseSkillEntry(fp, "待安装"));
+        populatePreview(res);
+    });
+    connect(pickJsonBtn, &QPushButton::clicked, this, [this]() {
+        const QString fp = QFileDialog::getOpenFileName(this, "选择 mcp.json / mcp_config.json", QDir::homePath(), "JSON (*.json)");
+        if (fp.isEmpty()) return;
+        QFile f(fp);
+        if (!f.open(QIODevice::ReadOnly)) return;
+        populatePreview(ExtensionInstaller::parseMcpJsonText(QString::fromUtf8(f.readAll()), QFileInfo(fp).absolutePath(), fp));
+    });
+
+    tabs_->setCurrentIndex(qBound(0, initialTab, 2));
+    root->addWidget(tabs_);
+
+    // Shared Live Inspection Preview & Checkboxes
+    statusLbl_ = new QLabel("请先输入仓库地址、粘贴 JSON 或选择本地目录，解析后勾选要安装的组件。", this);
+    statusLbl_->setWordWrap(true);
+    statusLbl_->setStyleSheet(QString("font-size:12px; font-weight:500; color:%1;").arg(th.inkSecondary.name()));
+    root->addWidget(statusLbl_);
+
+    previewList_ = new QListWidget(this);
+    previewList_->setMinimumHeight(175);
+    previewList_->setStyleSheet(QString(
+        "QListWidget { background:%1; color:%2; border:1px solid %3; border-radius:9px; padding:6px; font-size:12px; outline:none; }"
+        "QListWidget::item { padding:7px 8px; border-radius:6px; }"
+    ).arg(th.surfaceSubtle.name(), th.inkPrimary.name(), th.border.name()));
+    root->addWidget(previewList_, 1);
+
+    autoSyncChk_ = new QCheckBox("安装 MCP 后立即握手连接并同步工具列表（写入按需自查工具库缓存）", this);
+    autoSyncChk_->setChecked(true);
+    autoSyncChk_->setStyleSheet(QString("font-size:12px; color:%1;").arg(th.inkPrimary.name()));
+    root->addWidget(autoSyncChk_);
+
+    auto* foot = new QHBoxLayout();
+    foot->addStretch(1);
+    auto* cancelBtn = new QPushButton("取消", this);
+    cancelBtn->setFixedHeight(32);
+    cancelBtn->setCursor(Qt::PointingHandCursor);
+    cancelBtn->setStyleSheet(QString("QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:8px; padding:0 15px; font-size:12px; } QPushButton:hover { background:%3; }")
+                                 .arg(th.inkSecondary.name(), th.border.name(), th.surfaceHover.name()));
+    connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+
+    installBtn_ = new QPushButton("安装所选项", this);
+    installBtn_->setFixedHeight(32);
+    installBtn_->setEnabled(false);
+    installBtn_->setCursor(Qt::PointingHandCursor);
+    installBtn_->setStyleSheet(QString(
+        "QPushButton { background:%1; color:%2; border:none; border-radius:8px; padding:0 18px; font-size:12px; font-weight:600; }"
+        "QPushButton:hover { background:%3; }"
+        "QPushButton:disabled { opacity:0.45; }"
+    ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name()));
+    connect(installBtn_, &QPushButton::clicked, this, &ExtensionInstallDialog::runInstallAndOptionalSync);
+
+    foot->addWidget(cancelBtn);
+    foot->addWidget(installBtn_);
+    root->addLayout(foot);
+}
+
+void ExtensionInstallDialog::populatePreview(const ExtensionInspectionResult& res) {
+    currentInspection_ = res;
+    previewList_->clear();
+    if (!res.ok) {
+        statusLbl_->setText("× " + res.error);
+        installBtn_->setEnabled(false);
+        return;
+    }
+
+    for (size_t i = 0; i < res.mcpServers.size(); ++i) {
+        const auto& m = res.mcpServers[i];
+        auto* item = new QListWidgetItem(
+            QString("[MCP · %1] %2  →  %3 %4")
+                .arg(m.transport.toUpper(), m.name, m.commandOrUrl, m.args),
+            previewList_);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        item->setCheckState(Qt::Checked);
+        item->setData(Qt::UserRole, QString("mcp"));
+        item->setData(Qt::UserRole + 1, static_cast<int>(i));
+    }
+
+    for (size_t i = 0; i < res.skills.size(); ++i) {
+        const auto& sk = res.skills[i];
+        auto* item = new QListWidgetItem(
+            QString("[Skill] %1  —  %2").arg(sk.name, sk.description.left(96)),
+            previewList_);
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        item->setCheckState(Qt::Checked);
+        item->setData(Qt::UserRole, QString("skill"));
+        item->setData(Qt::UserRole + 1, static_cast<int>(i));
+    }
+
+    QString st = QString("✓ 解析完成：发现 %1 个 MCP 服务、%2 个 Skill 技能。")
+                     .arg(res.mcpServers.size())
+                     .arg(res.skills.size());
+    if (!res.warnings.isEmpty()) {
+        st += "\n⚠ " + res.warnings.join(" | ");
+    }
+    statusLbl_->setText(st);
+    installBtn_->setEnabled(previewList_->count() > 0);
+}
+
+void ExtensionInstallDialog::runInstallAndOptionalSync() {
+    std::vector<McpServerConfig> selMcps;
+    std::vector<SkillEntry> selSkills;
+    for (int i = 0; i < previewList_->count(); ++i) {
+        QListWidgetItem* it = previewList_->item(i);
+        if (!it || it->checkState() != Qt::Checked) continue;
+        const QString kind = it->data(Qt::UserRole).toString();
+        bool okIdx = false;
+        const int idx = it->data(Qt::UserRole + 1).toInt(&okIdx);
+        if (!okIdx) continue;
+        if (kind == "mcp" && idx >= 0 && idx < static_cast<int>(currentInspection_.mcpServers.size())) {
+            selMcps.push_back(currentInspection_.mcpServers[static_cast<size_t>(idx)]);
+        } else if (kind == "skill" && idx >= 0 && idx < static_cast<int>(currentInspection_.skills.size())) {
+            selSkills.push_back(currentInspection_.skills[static_cast<size_t>(idx)]);
+        }
+    }
+
+    const auto sum = ExtensionInstaller::installSelected(storage_, dataDir_, selMcps, selSkills, currentInspection_.sourceLabel);
+    if (!sum.ok) {
+        statusLbl_->setText("× " + sum.error);
+        return;
+    }
+    installedAnything_ = true;
+
+    if (!autoSyncChk_->isChecked() || sum.installedMcpIds.isEmpty()) {
+        QMessageBox::information(this, "安装成功",
+                                 QString("已安装 %1 个 MCP 服务、%2 个 Skill 技能。")
+                                     .arg(sum.installedMcpCount)
+                                     .arg(sum.installedSkillCount));
+        accept();
+        return;
+    }
+
+    // Live-connect and sync tools/list for each installed MCP server
+    installBtn_->setEnabled(false);
+    ghFetchBtn_->setEnabled(false);
+    statusLbl_->setText(QString("已写入配置，正在握手同步 %1 个 MCP 服务器的工具列表…").arg(sum.installedMcpIds.size()));
+
+    auto remaining = std::make_shared<int>(sum.installedMcpIds.size());
+    auto syncedToolsTotal = std::make_shared<int>(0);
+    auto syncNotes = std::make_shared<QStringList>();
+    const auto allServers = McpClientManager::loadServers(storage_);
+    QPointer<ExtensionInstallDialog> guard(this);
+
+    for (const QString& sid : sum.installedMcpIds) {
+        std::optional<McpServerConfig> cfgOpt;
+        for (const auto& s : allServers) {
+            if (s.id == sid) { cfgOpt = s; break; }
+        }
+        if (!cfgOpt.has_value()) {
+            --(*remaining);
+            continue;
+        }
+        McpClientManager::instance().syncServerTools(storage_, *cfgOpt, [guard, remaining, syncedToolsTotal, syncNotes, sum](McpSyncResult r) {
+            if (!guard) return;
+            if (r.ok) {
+                *syncedToolsTotal += r.toolCount;
+                *syncNotes << QString("✓ %1：同步 %2 个工具").arg(r.serverName).arg(r.toolCount);
+            } else {
+                *syncNotes << QString("⚠ %1：已安装但首次同步失败（%2），可稍后在 MCP 卡片重试").arg(r.serverName, r.error.left(140));
+            }
+            --(*remaining);
+            if (*remaining <= 0) {
+                QMessageBox::information(guard, "安装完成",
+                                         QString("安装完成：%1 个 MCP（已同步 %2 个工具）、%3 个 Skill。\n\n%4")
+                                             .arg(sum.installedMcpCount)
+                                             .arg(*syncedToolsTotal)
+                                             .arg(sum.installedSkillCount)
+                                             .arg(syncNotes->join('\n')));
+                guard->accept();
+            }
+        });
+    }
 }
 
 // ==================== AgentLibraryDialog ====================

@@ -80,11 +80,17 @@ public:
     static ToolSafetyAssessment assessSafety(const ToolCallRequest& call,
                                              const QString& workspaceRoot,
                                              const QString& approvalPolicy,
-                                             const QString& executionEnv = "sandbox");
+                                             const QString& executionEnv = "sandbox",
+                                             const QStringList& extraReadOnlyRoots = {});
     static ToolSafetyAssessment assessCustomToolSafety(const CustomToolRecord& rec,
                                                        const ToolCallRequest& call,
                                                        const QString& approvalPolicy,
                                                        const QString& executionEnv = "sandbox");
+    static ToolSafetyAssessment assessMcpToolSafety(const McpCachedTool& tool,
+                                                    const QString& approvalOverride,
+                                                    const ToolCallRequest& call,
+                                                    const QString& approvalPolicy,
+                                                    const QString& executionEnv = "sandbox");
 
     // Concise one-line UI label for live tool trace
     static QString formatCallSummary(const ToolCallRequest& call, const QString& workspaceRoot);

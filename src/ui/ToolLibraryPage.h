@@ -61,6 +61,9 @@ private:
 
     void openToolDetailDialog(const ManagedToolItem& item);
     void openCustomToolEditor(const std::optional<CustomToolRecord>& existing);
+    void openExtensionInstaller(int initialTab = 0);
+    void openMcpServerToolsDialog(const McpServerConfig& srv);
+    void openSkillViewerDialog(const SkillEntry& sk);
     void openWebSearchSettingsDialog();
     void deleteCustomTool(const CustomToolRecord& rec);
     void showImportExportMenu(QWidget* anchor);
@@ -88,6 +91,7 @@ private:
     QLineEdit* searchEd_ = nullptr;
     QAction* searchIconAct_ = nullptr;
     QPushButton* ioBtn_ = nullptr;
+    QPushButton* installExtBtn_ = nullptr;
     QPushButton* createBtn_ = nullptr;
     QPushButton* backBtn_ = nullptr;
 

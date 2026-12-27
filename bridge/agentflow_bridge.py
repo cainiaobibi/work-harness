@@ -457,17 +457,29 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "agentflow_manage_mcp_servers",
-        "description": "List, save, toggle enabled state, or delete external MCP server connections registered inside AgentFlowHarness.",
+        "description": "Manage MCP servers & Skills inside AgentFlowHarness: list/save/toggle/delete MCP servers, install from GitHub repos (e.g. https://github.com/morluto/rea), paste standard mcp.json/server.json, import local plugin directories or SKILL.md, live-sync tools/list, list cached MCP tools, or uninstall a Skill.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "save", "toggle", "delete"]},
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "save", "toggle", "delete", "install_github", "install_json", "install_local", "sync_tools", "list_tools", "uninstall_skill"],
+                },
                 "id": {"type": "string"},
                 "name": {"type": "string"},
                 "transport": {"type": "string", "enum": ["stdio", "http"]},
                 "commandOrUrl": {"type": "string"},
                 "args": {"type": "string"},
+                "cwd": {"type": "string"},
+                "envJson": {"type": "string"},
+                "headersJson": {"type": "string"},
+                "approvalOverride": {"type": "string", "enum": ["inherit", "auto", "ask", "deny"]},
                 "enabled": {"type": "boolean"},
+                "repo": {"type": "string", "description": "GitHub URL or owner/repo for action='install_github' (e.g. https://github.com/morluto/rea)."},
+                "json": {"description": "Standard mcpServers / server.json payload (string or object) for action='install_json'."},
+                "path": {"type": "string", "description": "Local plugin directory or SKILL.md path for action='install_local' or 'uninstall_skill'."},
+                "query": {"type": "string", "description": "Optional keyword filter for action='list_tools'."},
+                "syncTools": {"type": "boolean", "description": "Whether to connect & sync tools/list immediately after installing (default true)."},
             },
             "required": ["action"],
         },
@@ -603,7 +615,9 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any], port: int) -> dict[str, A
         t = 125.0 if args.get("action") == "test_tool" else 30.0
         return call_bridge("POST", "/api/tools", args, port=port, timeout=t)
     if name == "agentflow_manage_mcp_servers":
-        return call_bridge("POST", "/api/mcp-servers", args, port=port)
+        act = str(args.get("action", "")).lower()
+        t = 120.0 if act in ("install_github", "sync_tools", "install_json", "install_local") else 30.0
+        return call_bridge("POST", "/api/mcp-servers", args, port=port, timeout=t)
 
     if name == "agentflow_list_providers":
         return call_bridge("GET", "/api/providers", port=port)

@@ -30,8 +30,9 @@ struct ManagedToolItem {
     int callCount = 0;                  // 100% real call count persisted in SQLite
     QString lastUsedAt;                 // ISO UTC timestamp of last real invocation
     QString detailPathOrTarget;         // command template / HTTP URL / SKILL.md path / MCP target
-    std::optional<ToolSpecDef> schema;  // present for directly executable tools (builtin + custom)
+    std::optional<ToolSpecDef> schema;  // present for directly executable tools (builtin + custom + synced MCP tools)
     std::optional<CustomToolRecord> customRecord;
+    std::optional<McpCachedTool> mcpTool;
 };
 
 struct ToolUsageStat {
@@ -49,6 +50,7 @@ struct ToolLibrarySummary {
     int totalBuiltin = 0;
     int totalCustom = 0;
     int totalMcp = 0;
+    int totalMcpTools = 0;
     int totalSkills = 0;
     int enabledExecutable = 0;
     int onDemandExecutable = 0;
@@ -112,6 +114,9 @@ public:
                                                                 const QString& toolName,
                                                                 const QSet<QString>& extraDisabled = {},
                                                                 bool subagentReadOnly = false);
+
+    // Resolve an MCP tool by qualified name (e.g. "mcp__rea__open_binary")
+    static std::optional<McpCachedTool> resolveMcpTool(Storage* storage, const QString& qualifiedName);
 
     // Agent self-discovery query (`search_tools`) across built-in, custom tools, MCP & local Skills
     static ToolSearchResponse searchForAgent(Storage* storage,

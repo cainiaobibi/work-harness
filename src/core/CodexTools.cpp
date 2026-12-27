@@ -979,7 +979,8 @@ QNetworkAccessManager* CodexToolRunner::ensureWebNam() {
 ToolSafetyAssessment CodexToolRunner::assessSafety(const ToolCallRequest& call,
                                                    const QString& workspaceRoot,
                                                    const QString& approvalPolicy,
-                                                   const QString& executionEnv) {
+                                                   const QString& executionEnv,
+                                                   const QStringList& extraReadOnlyRoots) {
     ToolSafetyAssessment out;
     const QString policy = approvalPolicy.trimmed().toLower(); // "auto" | "ask" | "readonly"
     const QString env = executionEnv.trimmed().toLower();      // "sandbox" | "local" (or legacy "live")
@@ -992,7 +993,16 @@ ToolSafetyAssessment CodexToolRunner::assessSafety(const ToolCallRequest& call,
         const QString rawP = call.args.value("path").toString().trimmed();
         if (isSandbox && !rawP.isEmpty()) {
             const QString abs = resolveWorkspacePath(rawP, workspaceRoot);
-            if (!isPathInsideWorkspace(abs, workspaceRoot)) {
+            bool insideAllowed = isPathInsideWorkspace(abs, workspaceRoot);
+            if (!insideAllowed) {
+                for (const QString& extraRoot : extraReadOnlyRoots) {
+                    if (!extraRoot.trimmed().isEmpty() && isPathInsideWorkspace(abs, extraRoot)) {
+                        insideAllowed = true;
+                        break;
+                    }
+                }
+            }
+            if (!insideAllowed) {
                 out.level = ToolSafetyLevel::HighRisk;
                 out.decision = ApprovalDecision::Deny;
                 out.preview = QString("读取路径：%1").arg(abs);
@@ -1215,7 +1225,70 @@ QString CodexToolRunner::formatCallSummary(const ToolCallRequest& call, const QS
         return win.isEmpty() ? QString("computer_use · %1").arg(act)
                              : QString("computer_use · %1 (%2)").arg(act, win.left(24));
     }
+    if (n.startsWith("mcp__")) {
+        const QStringList segs = n.split("__");
+        if (segs.size() >= 3) {
+            return QString("MCP:%1 · %2").arg(segs[1], segs.mid(2).join("__"));
+        }
+    }
     return n;
+}
+
+ToolSafetyAssessment CodexToolRunner::assessMcpToolSafety(const McpCachedTool& tool,
+                                                          const QString& approvalOverride,
+                                                          const ToolCallRequest& call,
+                                                          const QString& approvalPolicy,
+                                                          const QString& executionEnv) {
+    ToolSafetyAssessment out;
+    const QString policy = approvalPolicy.trimmed().toLower();
+    const QString ov = approvalOverride.trimmed().toLower();
+    const QString env = executionEnv.trimmed().toLower();
+    const bool isSandbox = (env != "local" && env != "live");
+
+    if (tool.safetyLevel == "high_risk") {
+        out.level = ToolSafetyLevel::HighRisk;
+        out.reason = QString("外部 MCP 高危工具（%1 / %2）").arg(tool.serverName, tool.toolName);
+    } else if (tool.safetyLevel == "readonly") {
+        out.level = ToolSafetyLevel::ReadOnly;
+        out.reason = QString("外部 MCP 只读工具（%1 / %2）").arg(tool.serverName, tool.toolName);
+    } else {
+        out.level = ToolSafetyLevel::WorkspaceWrite;
+        out.reason = QString("外部 MCP 工具调用（%1 / %2）").arg(tool.serverName, tool.toolName);
+    }
+    out.preview = QString("MCP 服务：%1\n工具：%2\n参数：%3")
+                      .arg(tool.serverName, tool.toolName, call.rawArguments.left(420));
+
+    if (ov == "deny") {
+        out.decision = ApprovalDecision::Deny;
+        out.reason = QString("工具库已禁止调用 MCP 服务「%1」。").arg(tool.serverName);
+        return out;
+    }
+    if (policy == "readonly") {
+        out.decision = (out.level == ToolSafetyLevel::ReadOnly) ? ApprovalDecision::Allow : ApprovalDecision::Deny;
+        if (out.decision == ApprovalDecision::Deny) {
+            out.reason = "当前处于「只读探索」权限，已拦截非只读 MCP 工具调用。";
+        }
+        return out;
+    }
+    if (ov == "ask") {
+        out.decision = ApprovalDecision::RequireApproval;
+        return out;
+    }
+    if (ov == "auto" && out.level != ToolSafetyLevel::HighRisk) {
+        out.decision = ApprovalDecision::Allow;
+        return out;
+    }
+    if (policy == "ask") {
+        out.decision = (out.level == ToolSafetyLevel::ReadOnly) ? ApprovalDecision::Allow : ApprovalDecision::RequireApproval;
+        return out;
+    }
+    // Default "auto": allow readonly/workspace_write in local host; ask for high_risk or non-readonly MCP under sandbox
+    if (out.level == ToolSafetyLevel::HighRisk || (isSandbox && out.level != ToolSafetyLevel::ReadOnly)) {
+        out.decision = ApprovalDecision::RequireApproval;
+    } else {
+        out.decision = ApprovalDecision::Allow;
+    }
+    return out;
 }
 
 void CodexToolRunner::cleanupActiveProcess() {

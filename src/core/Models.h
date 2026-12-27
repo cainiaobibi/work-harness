@@ -365,7 +365,9 @@ struct SkillEntry {
     QString name;
     QString description;
     QString filePath;
-    QString source; // "工作区" | "插件" | "全局" | "导入"
+    QString source;      // "已安装" | "工作区" | "插件" | "全局" | "导入"
+    QString installDir;  // Root folder under <dataDir>/skills/<slug> if user-installed (enables 1-click uninstall)
+    QString sourceUrl;   // Optional GitHub URL or origin recorded in .agentflow_origin.json
 };
 
 struct McpServerConfig {
@@ -373,8 +375,26 @@ struct McpServerConfig {
     QString name;
     QString transport = "stdio"; // "stdio" | "http"
     QString commandOrUrl;
-    QString args;
+    QString args;                // Human-readable joined args (backward compatible)
+    QStringList argsList;        // Exact argv array (preferred when non-empty)
+    QString cwd;                 // Optional working directory for stdio server
+    QString envJson;             // Optional JSON object {"KEY":"VALUE"} (DPAPI-protected at rest)
+    QString headersJson;         // Optional JSON object {"Authorization":"Bearer ..."} for HTTP (DPAPI-protected at rest)
+    QString sourceUrl;           // Optional origin (GitHub URL / "json" / "local")
+    QString installDir;          // Optional installed extension directory under <dataDir>/extensions/
+    QString approvalOverride = "inherit"; // "inherit" | "auto" | "ask" | "deny"
     bool enabled = true;
+};
+
+// Cached tool schema discovered from a connected MCP server via tools/list
+struct McpCachedTool {
+    QString serverId;
+    QString serverName;
+    QString toolName;            // Original MCP tool name (e.g. "open_binary")
+    QString qualifiedName;       // LLM-safe unique name (e.g. "mcp__rea__open_binary", <=64 chars)
+    QString description;
+    QJsonObject inputSchema;
+    QString safetyLevel = "workspace_write"; // "readonly" (readOnlyHint) | "workspace_write" | "high_risk" (destructiveHint)
 };
 
 // User-registered Custom Tool persisted in SQLite (CLI/PowerShell or HTTP/Webhook)

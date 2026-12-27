@@ -1,5 +1,6 @@
 #include "core/ToolLibrary.h"
 #include "core/CodexTools.h"
+#include "core/McpClient.h"
 #include "ui/Dialogs.h"
 
 #include <QJsonArray>
@@ -407,8 +408,11 @@ std::vector<ManagedToolItem> ToolLibrary::listAllItems(Storage* storage,
             out.push_back(std::move(item));
         }
 
-        // 3. Configured MCP connectors
-        for (const auto& m : loadMcpServers(storage)) {
+        // 3. Configured MCP connectors + their cached executable tools (100% zero-preload on-demand!)
+        const auto mcpServers = McpClientManager::loadServers(storage);
+        QHash<QString, McpServerConfig> mcpById;
+        for (const auto& m : mcpServers) {
+            mcpById.insert(m.id, m);
             ManagedToolItem item;
             item.id = m.id;
             item.name = m.name;
@@ -417,10 +421,48 @@ std::vector<ManagedToolItem> ToolLibrary::listAllItems(Storage* storage,
             item.sourceKind = "mcp";
             item.category = "mcp";
             item.tags = {"mcp", "connector", "连接器", m.transport, m.name};
-            item.safetyLevel = "high_risk";
+            item.safetyLevel = "workspace_write";
             item.enabled = m.enabled;
             item.alwaysLoaded = false;
+            item.approvalOverride = m.approvalOverride;
             item.detailPathOrTarget = m.commandOrUrl + (m.args.isEmpty() ? QString() : (" " + m.args));
+            out.push_back(std::move(item));
+        }
+
+        // 3b. Individual cached executable MCP tools discovered via tools/list
+        for (const auto& mt : McpClientManager::loadCachedTools(storage)) {
+            if (!mcpById.contains(mt.serverId)) continue;
+            const auto& srv = mcpById.value(mt.serverId);
+            ManagedToolItem item;
+            item.id = mt.serverId + "::" + mt.toolName;
+            item.name = mt.qualifiedName;
+            item.titleZh = QString("%1 · %2").arg(srv.name, mt.toolName);
+            item.description = mt.description.isEmpty()
+                                   ? QString("MCP 工具 %1（来自 %2）").arg(mt.toolName, srv.name)
+                                   : mt.description;
+            item.sourceKind = "mcp_tool";
+            item.category = "mcp";
+            item.tags = {"mcp", srv.name, mt.toolName, mt.qualifiedName};
+            for (const QString& part : mt.toolName.split('_', Qt::SkipEmptyParts)) {
+                if (part.size() >= 2) item.tags << part;
+            }
+            item.safetyLevel = mt.safetyLevel;
+            item.enabled = srv.enabled;
+            item.alwaysLoaded = false; // Zero-preload: even 234 REA tools cost 0 tokens until search_tools activates them!
+            item.approvalOverride = srv.approvalOverride;
+            const auto u = usage.value(mt.qualifiedName);
+            item.callCount = u.callCount;
+            item.lastUsedAt = u.lastUsedAt;
+            item.detailPathOrTarget = QString("%1 (%2)").arg(srv.name, mt.toolName);
+
+            ToolSpecDef spec;
+            spec.name = mt.qualifiedName;
+            spec.description = QString("[MCP:%1/%2] %3").arg(srv.name, mt.toolName, item.description);
+            spec.parametersSchema = mt.inputSchema;
+            if (!spec.parametersSchema.contains("type")) spec.parametersSchema.insert("type", "object");
+            if (!spec.parametersSchema.contains("properties")) spec.parametersSchema.insert("properties", QJsonObject{});
+            item.schema = std::move(spec);
+            item.mcpTool = mt;
             out.push_back(std::move(item));
         }
     }
@@ -454,6 +496,7 @@ ToolLibrarySummary ToolLibrary::summarize(Storage* storage, const QString& works
         if (it.sourceKind == "builtin") ++s.totalBuiltin;
         else if (it.sourceKind == "custom_shell" || it.sourceKind == "custom_http") ++s.totalCustom;
         else if (it.sourceKind == "mcp") ++s.totalMcp;
+        else if (it.sourceKind == "mcp_tool") ++s.totalMcpTools;
         else if (it.sourceKind == "skill") ++s.totalSkills;
 
         if (it.schema.has_value() && it.enabled && it.approvalOverride != "deny") {
@@ -500,11 +543,33 @@ QString ToolLibrary::buildDirectoryPrompt(Storage* storage,
     int onDemandCount = 0;
     int skillCount = 0;
     int mcpCount = 0;
+    int mcpToolCount = 0;
+    QHash<QString, int> mcpToolsPerServer;
+    QStringList mcpServerLines;
+    QStringList skillLines;
 
     for (const auto& it : items) {
         if (!it.enabled || it.approvalOverride == "deny") continue;
-        if (it.sourceKind == "skill") { ++skillCount; continue; }
+        if (it.sourceKind == "skill") {
+            ++skillCount;
+            if (skillLines.size() < 12) {
+                skillLines << QString("  - Skill `%1`: %2 (guide: `%3`)")
+                                  .arg(it.name, it.description.trimmed().left(68), it.detailPathOrTarget);
+            }
+            continue;
+        }
         if (it.sourceKind == "mcp") { ++mcpCount; continue; }
+        if (it.sourceKind == "mcp_tool") {
+            ++mcpToolCount;
+            if (it.mcpTool.has_value()) {
+                mcpToolsPerServer[it.mcpTool->serverId] = mcpToolsPerServer.value(it.mcpTool->serverId, 0) + 1;
+            }
+            if (!subagentReadOnly || !isSubagentRestricted(it.name, it.safetyLevel)) {
+                ++enabledExec;
+                if (!it.alwaysLoaded) ++onDemandCount;
+            }
+            continue;
+        }
         if (!it.schema.has_value()) continue;
         if (subagentReadOnly && isSubagentRestricted(it.name, it.safetyLevel)) continue;
         ++enabledExec;
@@ -515,6 +580,13 @@ QString ToolLibrary::buildDirectoryPrompt(Storage* storage,
         }
     }
 
+    for (const auto& it : items) {
+        if (it.sourceKind != "mcp" || !it.enabled || it.approvalOverride == "deny") continue;
+        const int cnt = mcpToolsPerServer.value(it.id, 0);
+        mcpServerLines << QString("  - MCP server `%1` (%2 tools on-demand — call `search_tools(category=\"mcp\", query=\"%1 ...\")` to activate)")
+                              .arg(it.name).arg(cnt);
+    }
+
     QStringList pinnedNames;
     for (const auto& s : initiallyLoaded) {
         if (s.name != "search_tools" && s.name != "ask_user") pinnedNames << s.name;
@@ -523,7 +595,7 @@ QString ToolLibrary::buildDirectoryPrompt(Storage* storage,
     QStringList indexLines;
     for (const auto& it : items) {
         if (!it.enabled || it.approvalOverride == "deny") continue;
-        if (!it.schema.has_value()) continue;
+        if (!it.schema.has_value() || it.sourceKind == "mcp_tool") continue; // MCP tools stay summarized per server to keep prompt lean!
         if (subagentReadOnly && isSubagentRestricted(it.name, it.safetyLevel)) continue;
         QString brief = it.titleZh.trimmed();
         if (!it.description.trimmed().isEmpty()) {
@@ -535,7 +607,7 @@ QString ToolLibrary::buildDirectoryPrompt(Storage* storage,
 
     QString out = QString(
         "\n\n## Standalone Tool Library (Zero-Preload On-Demand Discovery)\n"
-        "- Tools live in an independent global Tool Library (%1 executable tools enabled: %2 on-demand, %3 pinned; plus %4 local skills, %5 MCP connectors). "
+        "- Tools live in an independent global Tool Library (%1 executable tools enabled: %2 on-demand, %3 pinned; plus %4 local skills, %5 MCP servers / %6 MCP tools). "
         "Their full JSON schemas are NOT pre-mounted so context stays lean and decoupled — call `search_tools(query=..., category=...)` to activate any tool below on demand.\n"
         "- **MANDATORY TOOL-DISCOVERY HABIT**:\n"
         "  - Need to verify unfamiliar platform/vendor rules or docs? Activate `web_search` / `web_fetch` (`category=\"web\"`) FIRST instead of guessing!\n"
@@ -543,19 +615,25 @@ QString ToolLibrary::buildDirectoryPrompt(Storage* storage,
         "  - Reading/editing files, listing directories, or searching code? Activate `read_file` / `write_file` / `apply_patch` / `list_dir` / `grep_files` (`category=\"workspace\"`) instead of writing bulky PowerShell via `shell_command`!\n"
         "  - Discovered a verified environment fact or pitfall? Activate `save_project_memory` (`category=\"context\"`).\n"
         "  - Need physical user action, missing prerequisite, or approval? Call `ask_user(question=..., options=...)` cleanly and WAIT — NEVER combine it with trailing shell calls.\n"
-        "- **On-Demand Capability Index** (call `search_tools` to unlock schemas):\n%6\n")
+        "- **On-Demand Capability Index** (call `search_tools` to unlock schemas):\n%7\n")
         .arg(enabledExec)
         .arg(onDemandCount)
         .arg(pinnedNames.size())
         .arg(skillCount)
         .arg(mcpCount)
+        .arg(mcpToolCount)
         .arg(indexLines.join('\n'));
 
     if (!customNames.isEmpty()) {
         out += QString("  - `custom` (%1): user-defined tools (%2)\n").arg(customNames.size()).arg(customNames.join(", "));
     }
-    if (skillCount > 0 || mcpCount > 0) {
-        out += QString("  - `skill` (%1) / `mcp` (%2): local SKILL.md guides & MCP connectors\n").arg(skillCount).arg(mcpCount);
+    if (!mcpServerLines.isEmpty()) {
+        out += "- **Installed MCP Servers (Zero-Preload — search via `search_tools(category=\"mcp\", query=...)`)**:\n"
+               + mcpServerLines.join('\n') + "\n";
+    }
+    if (!skillLines.isEmpty()) {
+        out += "- **Installed Skills (activate `read_file` to read full SKILL.md before executing specialized workflows)**:\n"
+               + skillLines.join('\n') + "\n";
     }
     if (!pinnedNames.isEmpty()) {
         out += QString("- Already pinned & ready immediately: %1\n").arg(pinnedNames.join(", "));
@@ -575,6 +653,21 @@ std::optional<ManagedToolItem> ToolLibrary::resolveExecutableTool(Storage* stora
         if (extraDisabled.contains(it.name)) return std::nullopt;
         if (subagentReadOnly && isSubagentRestricted(it.name, it.safetyLevel)) return std::nullopt;
         return it;
+    }
+    return std::nullopt;
+}
+
+std::optional<McpCachedTool> ToolLibrary::resolveMcpTool(Storage* storage, const QString& qualifiedName) {
+    if (!storage || !qualifiedName.startsWith("mcp__")) return std::nullopt;
+    const auto servers = McpClientManager::loadServers(storage);
+    QSet<QString> enabledIds;
+    for (const auto& s : servers) {
+        if (s.enabled && s.approvalOverride != "deny") enabledIds.insert(s.id);
+    }
+    for (const auto& t : McpClientManager::loadCachedTools(storage)) {
+        if (t.qualifiedName == qualifiedName && enabledIds.contains(t.serverId)) {
+            return t;
+        }
     }
     return std::nullopt;
 }
@@ -607,13 +700,23 @@ ToolSearchResponse ToolLibrary::searchForAgent(Storage* storage,
         QStringList lines;
         lines << QString("Tool Library Index (%1 enabled entries). Call `search_tools(query=...)` or `search_tools(category=...)` to activate specific tools:").arg(pool.size());
         const QStringList order = {"workspace", "system", "web", "context", "custom", "mcp", "skill"};
-        for (const QString& c : order) {
+        for (const auto& c : order) {
             QStringList catLines;
+            int mcpShown = 0;
+            int mcpOmitted = 0;
             for (const auto& it : pool) {
                 if (it.category != c) continue;
+                if (it.sourceKind == "mcp_tool") {
+                    if (cat != "mcp") continue; // In full-library index, summarize by MCP server instead of dumping 200+ tools
+                    if (mcpShown >= 40) { ++mcpOmitted; continue; }
+                    ++mcpShown;
+                }
                 catLines << QString("  - %1 (%2) [%3]: %4")
-                                .arg(it.name, it.titleZh, safetyLabelZh(it.safetyLevel), it.description);
+                                .arg(it.name, it.titleZh, safetyLabelZh(it.safetyLevel), it.description.left(90));
                 resp.matchedItems.push_back(it);
+            }
+            if (mcpOmitted > 0) {
+                catLines << QString("  ... (+%1 more MCP tools; narrow with search_tools(category=\"mcp\", query=\"...\"))").arg(mcpOmitted);
             }
             if (!catLines.isEmpty()) {
                 lines << QString("\n[%1 / %2]").arg(c, categoryLabelZh(c));

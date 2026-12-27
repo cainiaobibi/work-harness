@@ -1,5 +1,7 @@
 #include "core/DefaultAgentEngine.h"
 #include "core/CodexPatch.h"
+#include "core/ExtensionInstaller.h"
+#include "core/McpClient.h"
 #include "core/Templates.h"
 #include "core/ToolLibrary.h"
 
@@ -1199,11 +1201,21 @@ void DefaultAgentEngine::processNextPendingToolCall() {
         if (!alreadyActive) activeToolSpecs_.push_back(*resolved->schema);
     }
 
-    // 3. Assess safety (respecting per-tool approvalOverride in Tool Library)
-    ToolSafetyAssessment safety = resolved->customRecord.has_value()
-                                      ? CodexToolRunner::assessCustomToolSafety(*resolved->customRecord, call, config_.approvalPolicy, config_.executionEnv)
-                                      : CodexToolRunner::assessSafety(call, config_.workspacePath, config_.approvalPolicy, config_.executionEnv);
-    if (!resolved->customRecord.has_value() && safety.decision != ApprovalDecision::Deny) {
+    // 3. Assess safety (respecting per-tool approvalOverride & installed Skill read-only roots under Sandbox!)
+    QStringList extraReadRoots;
+    if (!config_.dataDir.trimmed().isEmpty()) {
+        extraReadRoots << QDir(config_.dataDir).filePath("skills")
+                       << QDir(config_.dataDir).filePath("extensions");
+    }
+    ToolSafetyAssessment safety;
+    if (resolved->mcpTool.has_value()) {
+        safety = CodexToolRunner::assessMcpToolSafety(*resolved->mcpTool, resolved->approvalOverride, call, config_.approvalPolicy, config_.executionEnv);
+    } else if (resolved->customRecord.has_value()) {
+        safety = CodexToolRunner::assessCustomToolSafety(*resolved->customRecord, call, config_.approvalPolicy, config_.executionEnv);
+    } else {
+        safety = CodexToolRunner::assessSafety(call, config_.workspacePath, config_.approvalPolicy, config_.executionEnv, extraReadRoots);
+    }
+    if (!resolved->customRecord.has_value() && !resolved->mcpTool.has_value() && safety.decision != ApprovalDecision::Deny) {
         if (resolved->approvalOverride == "ask") {
             safety.decision = ApprovalDecision::RequireApproval;
             if (safety.reason.isEmpty()) safety.reason = QString("工具库已将「%1」设为每次执行前审批").arg(call.name);
@@ -1525,6 +1537,22 @@ void DefaultAgentEngine::executeCurrentToolCall(bool fromGate) {
 
     // Record real invocation telemetry for Tool Library
     ToolLibrary::recordToolInvocation(storage_, call.name);
+
+    // Dispatch connected MCP server tool (stdio or Streamable HTTP/SSE) if matched
+    if (storage_ && call.name.startsWith("mcp__")) {
+        if (const auto mcpOpt = ToolLibrary::resolveMcpTool(storage_, call.name)) {
+            const quint64 token = runToken_;
+            McpClientManager::instance().callTool(
+                storage_, mcpOpt->serverId, mcpOpt->toolName, call.args,
+                config_.workspacePath, config_.dataDir,
+                [this, token, call](ToolExecResult res) {
+                    if (!running_ || token != runToken_) return;
+                    recordToolResultAndAdvance(call, res, res.ok ? "完成" : "失败");
+                },
+                90000);
+            return;
+        }
+    }
 
     // Dispatch user-defined custom tool (CLI / HTTP) if matched in SQLite
     if (storage_) {
@@ -2584,6 +2612,173 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
                        nTools != nullptr && nTools->toolMode == "native_tools" &&
                        nSup != nullptr,
                        "Blueprint hygiene: builtin_default_agent clean (maxRetries=0, 0 red-team leakage, da_supervisor wired)");
+
+        // 10a. ExtensionInstaller: GitHub URL normalization + standard mcp.json & official MCP Registry server.json parsing
+        {
+            QString own, rep, br, curl;
+            const bool gh1 = ExtensionInstaller::normalizeGitHubRepo("https://github.com/morluto/rea/tree/main", own, rep, br, curl);
+            const bool ghOk = gh1 && own == "morluto" && rep == "rea" && br == "main" && curl == "https://github.com/morluto/rea.git";
+
+            const QString regJson = R"json({
+                "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+                "name": "io.github.example/demo-pkg",
+                "title": "DemoPkg",
+                "packages": [{
+                    "registryType": "npm",
+                    "identifier": "demo-mcp-pkg",
+                    "version": "1.2.3",
+                    "runtimeHint": "npx",
+                    "packageArguments": [{"type": "positional", "value": "mcp"}]
+                }]
+            })json";
+            const auto parsedReg = ExtensionInstaller::parseMcpJsonText(regJson, {}, "https://github.com/example/demo-pkg");
+            const bool regOk = parsedReg.ok && parsedReg.mcpServers.size() == 1 &&
+                               parsedReg.mcpServers[0].commandOrUrl == "npx" &&
+                               parsedReg.mcpServers[0].argsList == QStringList({"-y", "demo-mcp-pkg@1.2.3", "mcp"});
+
+            allOk &= check(ghOk && regOk,
+                           "ExtensionInstaller: GitHub URL normalization & official MCP Registry server.json parsing");
+        }
+
+        // 10b. End-to-End Plugin Directory Install (MCP + Skill with references/) + Sandbox Skill Read + Live Stdio MCP Client (initialize -> paginated tools/list -> zero-preload search_tools -> real tools/call -> uninstall)
+        {
+            const QString mockRepoDir = QDir(ws).filePath("mock_plugin_repo");
+            const QString mockDataDir = QDir(ws).filePath("mock_ext_data");
+            QDir().mkpath(QDir(mockRepoDir).filePath(".agents/skills/demo-re-skill/references"));
+            QDir().mkpath(mockDataDir);
+
+            // Create a real tiny Python stdio MCP server supporting initialize, paginated tools/list (2 pages), and tools/call
+            const QString pyServerPath = QDir(mockRepoDir).filePath("mock_mcp_server.py");
+            {
+                QFile pf(pyServerPath);
+                pf.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                pf.write(R"py(import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method", "")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock-mcp", "version": "1.0.0"}}}
+    elif m == "notifications/initialized":
+        continue
+    elif m == "tools/list":
+        cur = (req.get("params") or {}).get("cursor", "")
+        if not cur:
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {
+                "tools": [{"name": "echo_reverse", "description": "Reverse a string via real stdio MCP", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}],
+                "nextCursor": "p2"
+            }}
+        else:
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {
+                "tools": [{"name": "inspect_header", "description": "Inspect mock binary header bytes", "annotations": {"readOnlyHint": True}, "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}}]
+            }}
+    elif m == "tools/call":
+        p = req.get("params") or {}
+        tn = p.get("name", "")
+        args = p.get("arguments") or {}
+        if tn == "echo_reverse":
+            s = str(args.get("text", ""))[::-1]
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": s}], "isError": False}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "unknown"}], "isError": True}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+)py");
+            }
+            {
+                QFile mf(QDir(mockRepoDir).filePath("mcp.json"));
+                mf.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                mf.write(R"json({
+                    "mcpServers": {
+                        "mock-mcp": {
+                            "command": "python",
+                            "args": ["${PLUGIN_ROOT}/mock_mcp_server.py"],
+                            "env": {"DEMO_SECRET": "top-secret-val"}
+                        }
+                    }
+                })json");
+            }
+            {
+                QFile sf(QDir(mockRepoDir).filePath(".agents/skills/demo-re-skill/SKILL.md"));
+                sf.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                sf.write("---\nname: demo-re-skill\ndescription: Demo reverse engineering skill\n---\n# Guide\nUse mock-mcp tools.\n");
+            }
+            {
+                QFile rf(QDir(mockRepoDir).filePath(".agents/skills/demo-re-skill/references/guide.md"));
+                rf.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                rf.write("# Deep Reference\n");
+            }
+
+            const auto insp = ExtensionInstaller::inspectLocalDirectory(mockRepoDir, "https://github.com/example/mock-plugin");
+            Storage extStore(QDir(ws).filePath("ext_e2e.db"));
+            extStore.init();
+            const auto sum = ExtensionInstaller::installSelected(&extStore, mockDataDir, insp.mcpServers, insp.skills, insp.sourceLabel);
+
+            const QString installedRef = QDir(mockDataDir).filePath("skills/demo-re-skill/references/guide.md");
+            const QString installedSkillMd = QDir(mockDataDir).filePath("skills/demo-re-skill/SKILL.md");
+            const auto sandboxReadCheck = CodexToolRunner::assessSafety(
+                ToolCallRequest{"sr1", "read_file", {{"path", installedRef}}, {}},
+                QDir(ws).filePath("isolated_project_only"),
+                "auto", "sandbox",
+                {QDir(mockDataDir).filePath("skills"), QDir(mockDataDir).filePath("extensions")});
+
+            // Verify DPAPI protection on MCP envJson at rest
+            const QString rawMcpSetting = extStore.getSetting("mcp_servers_json");
+            const bool dpapiEnvOk = !rawMcpSetting.contains("top-secret-val") && rawMcpSetting.contains("dpapi:");
+
+            allOk &= check(insp.ok && insp.mcpServers.size() == 1 && insp.skills.size() == 1 &&
+                           sum.ok && sum.installedMcpCount == 1 && sum.installedSkillCount == 1 &&
+                           QFileInfo::exists(installedRef) && dpapiEnvOk &&
+                           sandboxReadCheck.decision == ApprovalDecision::Allow,
+                           "ExtensionInstaller: plugin dir inspect + install (MCP DPAPI env + Skill w/ references/) + Sandbox read allow");
+
+            // Live stdio MCP client E2E (sync paginated tools/list -> zero-preload check -> search_tools -> real tools/call)
+            const auto loadedSrvs = McpClientManager::loadServers(&extStore);
+            McpSyncResult syncRes;
+            if (!loadedSrvs.empty()) {
+                QEventLoop loop;
+                McpClientManager::instance().syncServerTools(&extStore, loadedSrvs.front(), [&](McpSyncResult r) {
+                    syncRes = std::move(r);
+                    loop.quit();
+                }, 15000);
+                QTimer::singleShot(16000, &loop, &QEventLoop::quit);
+                loop.exec();
+            }
+
+            const auto initSpecs = ToolLibrary::buildInitialActiveSpecs(&extStore);
+            const auto srMcp = ToolLibrary::searchForAgent(&extStore, ws, mockDataDir, "echo_reverse", "mcp");
+            ToolExecResult callRes;
+            if (syncRes.ok && !loadedSrvs.empty()) {
+                QEventLoop loop2;
+                McpClientManager::instance().callTool(
+                    &extStore, loadedSrvs.front().id, "echo_reverse",
+                    QJsonObject{{"text", "AgentFlow"}}, ws, mockDataDir,
+                    [&](ToolExecResult r) {
+                        callRes = std::move(r);
+                        loop2.quit();
+                    }, 15000);
+                QTimer::singleShot(16000, &loop2, &QEventLoop::quit);
+                loop2.exec();
+                McpClientManager::instance().disconnectServer(loadedSrvs.front().id);
+            }
+
+            QString unErr;
+            const bool unOk = ExtensionInstaller::uninstallSkill(mockDataDir, installedSkillMd, &unErr) && !QFileInfo::exists(installedSkillMd);
+
+            allOk &= check(syncRes.ok && syncRes.toolCount == 2 &&
+                           initSpecs.size() == 2 && // STILL zero-preload (only search_tools + ask_user!)
+                           srMcp.activatedSpecs.size() == 1 && srMcp.activatedSpecs[0].name == "mcp__mock_mcp__echo_reverse" &&
+                           callRes.ok && callRes.output.trimmed() == "wolFtnegA" &&
+                           unOk,
+                           QString("McpClientManager E2E: live stdio handshake + 2-page tools/list (%1 tools) + zero-preload search_tools + tools/call='%2' + Skill uninstall")
+                               .arg(syncRes.toolCount)
+                               .arg(callRes.output.trimmed().left(24)));
+        }
     }
 
     reportOut = log.join('\n');
