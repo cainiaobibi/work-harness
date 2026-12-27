@@ -1972,6 +1972,7 @@ void MainWindow::executeWorkflowLoop(const QString& fullInput, const QString& pr
 void MainWindow::stopAllExecution() {
     ++directChatToken_;
     pendingGatePayload_.reset();
+    pendingGateSince_ = {};
     cleanupDirectCli();
     if (defaultAgent_->isRunning()) defaultAgent_->stop();
     if (engine_->isRunning()) engine_->stopRun();
@@ -2062,6 +2063,7 @@ void MainWindow::wireAllSignals() {
     connect(threadPane_, &AiCopilotPane::stopExecutionRequested, this, &MainWindow::stopAllExecution);
     connect(threadPane_, &AiCopilotPane::humanDecisionSubmitted, this, [this](const HumanDecision& dec) {
         pendingGatePayload_.reset();
+        pendingGateSince_ = {};
         if (defaultAgent_->isWaitingApproval()) {
             defaultAgent_->submitApproval(dec.approved, dec.feedback);
         } else {
@@ -2127,6 +2129,7 @@ void MainWindow::wireAllSignals() {
     });
     connect(defaultAgent_, &DefaultAgentEngine::approvalRequested, this, [this](const HumanWaitPayload& wp) {
         pendingGatePayload_ = wp;
+        pendingGateSince_ = QDateTime::currentDateTimeUtc();
         threadPane_->showInlineHumanGate(wp);
     });
     connect(defaultAgent_, &DefaultAgentEngine::milestoneReached, this, [this](const QString& threadId, const QString& title, const QString& detail) {
@@ -2146,6 +2149,7 @@ void MainWindow::wireAllSignals() {
     });
     connect(defaultAgent_, &DefaultAgentEngine::turnFinished, this, [this](const DefaultAgentFinishedPayload& res) {
         pendingGatePayload_.reset();
+        pendingGateSince_ = {};
         QJsonArray stepsMeta;
         for (const auto& s : res.toolSteps) {
             QJsonObject so{
@@ -2378,12 +2382,14 @@ void MainWindow::wireAllSignals() {
     });
     connect(engine_, &ExecutionEngine::humanWaitRequested, this, [this](const HumanWaitPayload& wp) {
         pendingGatePayload_ = wp;
+        pendingGateSince_ = QDateTime::currentDateTimeUtc();
         updateCanvasRunVisuals(static_cast<int>(activeSteps_.size()) - 1, {}, 0, {}, wp.nodeId);
         workbench_->setActiveExecutionNode(wp.nodeId, wp.nodeLabel, "waiting_human", 0, "等待人工审批");
         threadPane_->showInlineHumanGate(wp);
     });
     connect(engine_, &ExecutionEngine::runFinished, this, [this](const QString& rid, const QString& status, const QString& err, const QJsonObject& finalOut) {
         pendingGatePayload_.reset();
+        pendingGateSince_ = {};
         QString deliverable = finalOut.value("deliverable").toString();
         if (deliverable.trimmed().isEmpty()) deliverable = finalOut.value("text").toString();
         if (deliverable.trimmed().isEmpty() && !activeSteps_.empty()) {
@@ -2766,13 +2772,18 @@ void MainWindow::wireLocalBridge() {
             }
             QJsonObject gateObj;
             if (pendingGatePayload_.has_value()) {
+                const qint64 waitSec = pendingGateSince_.isValid()
+                                           ? qMax<qint64>(0, pendingGateSince_.secsTo(QDateTime::currentDateTimeUtc()))
+                                           : 0;
                 gateObj = QJsonObject{
                     {"kind", pendingGatePayload_->kind},
                     {"nodeId", pendingGatePayload_->nodeId},
                     {"nodeLabel", pendingGatePayload_->nodeLabel},
                     {"prompt", pendingGatePayload_->prompt},
                     {"preview", pendingGatePayload_->preview},
-                    {"options", QJsonArray::fromStringList(pendingGatePayload_->options)}
+                    {"options", QJsonArray::fromStringList(pendingGatePayload_->options)},
+                    {"createdAt", pendingGateSince_.isValid() ? pendingGateSince_.toString(Qt::ISODate) : QString()},
+                    {"waitingSeconds", waitSec}
                 };
             }
             respond(200, {
@@ -2887,6 +2898,7 @@ void MainWindow::wireLocalBridge() {
                     const QString editedText = body.value("editedText").toString();
                     if (defaultAgent_->isWaitingApproval()) {
                         pendingGatePayload_.reset();
+                        pendingGateSince_ = {};
                         threadPane_->clearInlineHumanGate();
                         defaultAgent_->submitApproval(approved, feedback);
                         respond(200, {{"ok", true}, {"engine", "default_agent"}, {"approved", approved}, {"feedback", feedback}});
@@ -2894,6 +2906,7 @@ void MainWindow::wireLocalBridge() {
                     }
                     if (engine_->isRunning() && pendingGatePayload_.has_value()) {
                         pendingGatePayload_.reset();
+                        pendingGateSince_ = {};
                         threadPane_->clearInlineHumanGate();
                         engine_->submitHumanDecision(HumanDecision{approved, feedback, editedText});
                         respond(200, {{"ok", true}, {"engine", "workflow"}, {"approved", approved}, {"feedback", feedback}});
@@ -2915,25 +2928,81 @@ void MainWindow::wireLocalBridge() {
                 }
 
                 if (method == "GET" && sub == "turns") {
+                    const QString sumRaw = query.queryItemValue("summaryOnly").trimmed().toLower();
+                    const bool summaryOnly = (sumRaw == "1" || sumRaw == "true" || sumRaw == "yes");
+                    auto compactTurnPayload = [summaryOnly](const QJsonObject& raw) -> QJsonObject {
+                        if (!summaryOnly) return raw;
+                        QJsonObject out;
+                        const QString at = raw.value("assistantText").toString();
+                        out.insert("assistantText", at.size() > 300 ? (at.left(300) + "…") : at);
+                        QJsonArray tcArr;
+                        for (const auto& v : raw.value("toolCalls").toArray()) {
+                            QJsonObject o = v.toObject();
+                            const QString ra = o.value("rawArguments").toString();
+                            if (ra.size() > 300) o["rawArguments"] = ra.left(300) + "…";
+                            o.remove("args");
+                            tcArr.append(o);
+                        }
+                        out.insert("toolCalls", tcArr);
+                        QJsonArray trArr;
+                        for (const auto& v : raw.value("toolResults").toArray()) {
+                            QJsonObject o = v.toObject();
+                            const QString c = o.value("content").toString();
+                            if (c.size() > 300) o["content"] = c.left(300) + "…";
+                            trArr.append(o);
+                        }
+                        out.insert("toolResults", trArr);
+                        return out;
+                    };
+
                     if (query.hasQueryItem("turnNo")) {
                         const int tno = query.queryItemValue("turnNo").toInt();
                         const auto tOpt = storage_->getContextTurn(tid, tno);
                         if (!tOpt) { respond(404, {{"ok", false}, {"error", QString("Turn #%1 not found").arg(tno)}}); return; }
-                        respond(200, {{"ok", true}, {"threadId", tid}, {"turn", QJsonObject{
+                        respond(200, {{"ok", true}, {"threadId", tid}, {"summaryOnly", summaryOnly}, {"turn", QJsonObject{
                             {"turnNo", tOpt->turnNo}, {"folded", tOpt->folded}, {"foldNote", tOpt->foldNote},
-                            {"rawChars", tOpt->rawChars}, {"createdAt", tOpt->createdAt}, {"payload", tOpt->rawJson}
+                            {"rawChars", tOpt->rawChars}, {"createdAt", tOpt->createdAt},
+                            {"payload", compactTurnPayload(tOpt->rawJson)}
                         }}});
                         return;
                     }
+
                     const auto turns = storage_->listContextTurns(tid);
+                    const int total = static_cast<int>(turns.size());
+                    int startIdx = 0;
+                    int endIdx = total;
+                    if (query.hasQueryItem("tail")) {
+                        bool ok = false;
+                        const int tailN = query.queryItemValue("tail").toInt(&ok);
+                        if (ok && tailN > 0) startIdx = qMax(0, total - tailN);
+                    } else {
+                        if (query.hasQueryItem("offset")) {
+                            bool ok = false;
+                            const int off = query.queryItemValue("offset").toInt(&ok);
+                            if (ok && off > 0) startIdx = qMin(total, off);
+                        }
+                        if (query.hasQueryItem("limit")) {
+                            bool ok = false;
+                            const int lim = query.queryItemValue("limit").toInt(&ok);
+                            if (ok && lim > 0) endIdx = qMin(total, startIdx + lim);
+                        }
+                    }
+
                     QJsonArray arr;
-                    for (const auto& t : turns) {
+                    for (int i = startIdx; i < endIdx; ++i) {
+                        const auto& t = turns[static_cast<size_t>(i)];
                         arr.append(QJsonObject{
                             {"turnNo", t.turnNo}, {"folded", t.folded}, {"foldNote", t.foldNote},
-                            {"rawChars", t.rawChars}, {"createdAt", t.createdAt}, {"payload", t.rawJson}
+                            {"rawChars", t.rawChars}, {"createdAt", t.createdAt},
+                            {"payload", compactTurnPayload(t.rawJson)}
                         });
                     }
-                    respond(200, {{"ok", true}, {"threadId", tid}, {"turnCount", arr.size()}, {"turns", arr}});
+                    respond(200, {
+                        {"ok", true}, {"threadId", tid},
+                        {"totalTurns", total}, {"turnCount", arr.size()},
+                        {"offset", startIdx}, {"summaryOnly", summaryOnly},
+                        {"turns", arr}
+                    });
                     return;
                 }
 

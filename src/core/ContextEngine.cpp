@@ -876,6 +876,24 @@ int ContextEngine::activeGraphNodeCount() const {
     return count;
 }
 
+void ContextEngine::upsertSystemGraphNode(const QString& id, const QString& type, const QString& content, const QString& source) {
+    const QString nid = id.trimmed();
+    const QString body = content.trimmed().left(320);
+    if (nid.isEmpty() || body.isEmpty()) return;
+    if (!nodes_.contains(nid)) {
+        nodeOrder_.push_back(nid);
+    }
+    WorkingGraphNode n = nodes_.value(nid);
+    n.id = nid;
+    n.type = type.trimmed().isEmpty() ? QString("finding") : type.trimmed();
+    n.content = body;
+    if (!source.trimmed().isEmpty()) n.source = source.trimmed();
+    n.removed = false;
+    n.version = qMax(1, n.version + (nodes_.contains(nid) ? 1 : 0));
+    nodes_[nid] = n;
+    persistState();
+}
+
 QString ContextEngine::serializeGraphXml() const {
     QStringList lines;
     lines << "<graph>";

@@ -217,6 +217,11 @@ bool Storage::init() {
     {
         QSqlQuery heal(database);
         heal.exec("UPDATE threads SET workflow_id='' WHERE workflow_id='builtin_default_agent'");
+        // Also recover any orphaned workflow runs left in 'running' status from prior crashes or forced exits!
+        heal.exec("UPDATE runs SET status='interrupted', "
+                  "error=CASE WHEN error='' THEN 'Recovered orphaned running state on startup' ELSE error END, "
+                  "finished_at=CASE WHEN finished_at='' THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now') ELSE finished_at END "
+                  "WHERE status='running'");
     }
 
     // Transparently migrate any legacy plaintext provider API keys to DPAPI ciphertext at rest
@@ -568,26 +573,28 @@ void Storage::appendStep(const QString& runId, const StepRecord& s) {
             tokens_in, tokens_out, duration_ms, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     )");
-    q.addBindValue(runId);
+    q.addBindValue(nonNull(runId));
     q.addBindValue(s.stepIndex);
-    q.addBindValue(s.nodeId);
+    q.addBindValue(nonNull(s.nodeId));
     q.addBindValue(nodeTypeToString(s.nodeType));
-    q.addBindValue(s.nodeLabel);
+    q.addBindValue(nonNull(s.nodeLabel));
     q.addBindValue(s.iteration);
-    q.addBindValue(s.status);
-    q.addBindValue(s.incomingWireId);
+    q.addBindValue(nonNull(s.status.isEmpty() ? QString("completed") : s.status));
+    q.addBindValue(nonNull(s.incomingWireId));
     q.addBindValue(QString::fromUtf8(QJsonDocument(fwArr).toJson(QJsonDocument::Compact)));
     q.addBindValue(dumpObj(s.rawInput));
     q.addBindValue(dumpObj(s.filteredInput));
-    q.addBindValue(s.promptRendered);
-    q.addBindValue(s.rawOutput);
+    q.addBindValue(nonNull(s.promptRendered));
+    q.addBindValue(nonNull(s.rawOutput));
     q.addBindValue(dumpObj(s.parsedOutput));
-    q.addBindValue(s.routedPort);
+    q.addBindValue(nonNull(s.routedPort));
     q.addBindValue(s.tokensIn);
     q.addBindValue(s.tokensOut);
     q.addBindValue(s.durationMs);
     q.addBindValue(s.createdAt.isEmpty() ? utcNowIso() : s.createdAt);
-    q.exec();
+    if (!q.exec()) {
+        lastError_ = "appendStep: " + q.lastError().text();
+    }
 
     QSqlQuery u(db());
     u.prepare("UPDATE runs SET total_steps = total_steps + 1, tokens_in = tokens_in + ?, tokens_out = tokens_out + ? WHERE id = ?");
@@ -598,7 +605,7 @@ void Storage::appendStep(const QString& runId, const StepRecord& s) {
 }
 
 void Storage::updateRunStatus(const QString& runId, const QString& status, const QJsonObject& finalOutput, const QString& error) {
-    const bool done = (status == "completed" || status == "failed" || status == "stopped");
+    const bool done = (status == "completed" || status == "failed" || status == "stopped" || status == "interrupted");
     QSqlQuery q(db());
     q.prepare(R"(
         UPDATE runs SET
@@ -609,15 +616,17 @@ void Storage::updateRunStatus(const QString& runId, const QString& status, const
         WHERE id = ?
     )");
     const QString outStr = dumpObj(finalOutput);
-    const QString finStr = done ? utcNowIso() : QString();
-    q.addBindValue(status);
+    const QString finStr = done ? utcNowIso() : QString("");
+    q.addBindValue(nonNull(status));
     q.addBindValue(outStr);
     q.addBindValue(outStr);
-    q.addBindValue(error);
+    q.addBindValue(nonNull(error));
     q.addBindValue(finStr);
     q.addBindValue(finStr);
-    q.addBindValue(runId);
-    q.exec();
+    q.addBindValue(nonNull(runId));
+    if (!q.exec()) {
+        lastError_ = "updateRunStatus: " + q.lastError().text();
+    }
 }
 
 std::vector<RunRecord> Storage::listRuns(const QString& workflowId, int limit) const {

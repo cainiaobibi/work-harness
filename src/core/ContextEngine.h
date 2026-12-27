@@ -112,7 +112,8 @@ public:
     // Lossless raw turn inspection (for unfold_turn tool, reads RAM or SQLite even after compaction)
     QString inspectRawTurn(int turnNo, int maxChars = 16000) const;
 
-    // Working graph serialization
+    // Working graph serialization & deterministic Harness milestone upsert (0 extra LLM tokens)
+    void upsertSystemGraphNode(const QString& id, const QString& type, const QString& content, const QString& source = {});
     QString serializeGraphXml() const;
     int activeGraphNodeCount() const;
 

@@ -520,27 +520,36 @@ QString ToolLibrary::buildDirectoryPrompt(Storage* storage,
         if (s.name != "search_tools" && s.name != "ask_user") pinnedNames << s.name;
     }
 
+    QStringList indexLines;
+    for (const auto& it : items) {
+        if (!it.enabled || it.approvalOverride == "deny") continue;
+        if (!it.schema.has_value()) continue;
+        if (subagentReadOnly && isSubagentRestricted(it.name, it.safetyLevel)) continue;
+        QString brief = it.titleZh.trimmed();
+        if (!it.description.trimmed().isEmpty()) {
+            const QString shortDesc = it.description.trimmed().left(32);
+            brief = brief.isEmpty() ? shortDesc : QString("%1（%2）").arg(brief, shortDesc);
+        }
+        indexLines << QString("  - `%1` [%2]: %3").arg(it.name, it.category, brief);
+    }
+
     QString out = QString(
         "\n\n## Standalone Tool Library (Zero-Preload On-Demand Discovery)\n"
         "- Tools live in an independent global Tool Library (%1 executable tools enabled: %2 on-demand, %3 pinned; plus %4 local skills, %5 MCP connectors). "
-        "They are NOT pre-mounted per agent so context stays lean and decoupled.\n"
-        "- **MANDATORY TOOL-DISCOVERY HABIT**: Before writing scripts, reading/editing files, browsing folders, searching code, fetching docs, or inspecting UI, ALWAYS call `search_tools(category=...)` or `search_tools(query=...)` FIRST to activate the dedicated specialized tools!\n"
-        "  - **NEVER abuse `shell_command`** for file creation (`Set-Content`/`Out-File`/heredoc scripts), reading files (`Get-Content`), listing directories (`Get-ChildItem`), or grepping (`Select-String`) when `workspace` tools exist — call `search_tools(category=\"workspace\")` once to unlock `read_file`, `write_file`, `apply_patch`, `list_dir`, and `grep_files`!\n"
-        "  - **NEVER tell the user to do something while still emitting `shell_command` in the same turn**: whenever physical device operation, login, missing prerequisite, or repeated failure requires user help, call `ask_user(question=..., options=...)` cleanly and WAIT.\n"
-        "- Categories available via `search_tools`:\n"
-        "  - `workspace` (%6): read files, list directories, regex grep, diff patch, write files\n"
-        "  - `system` (%7): PowerShell shell commands, Windows desktop GUI control\n"
-        "  - `web` (%8): real-time internet search, URL fetch, persistent AI browser inspection, local image vision\n"
-        "  - `context` (%9): task plan, lossless SQLite turn unfold, isolated sub-agent, project memory\n")
+        "Their full JSON schemas are NOT pre-mounted so context stays lean and decoupled — call `search_tools(query=..., category=...)` to activate any tool below on demand.\n"
+        "- **MANDATORY TOOL-DISCOVERY HABIT**:\n"
+        "  - Need to verify unfamiliar platform/vendor rules or docs? Activate `web_search` / `web_fetch` (`category=\"web\"`) FIRST instead of guessing!\n"
+        "  - Multi-step task? Activate `update_plan` (`category=\"context\"`) to stay organized.\n"
+        "  - Reading/editing files, listing directories, or searching code? Activate `read_file` / `write_file` / `apply_patch` / `list_dir` / `grep_files` (`category=\"workspace\"`) instead of writing bulky PowerShell via `shell_command`!\n"
+        "  - Discovered a verified environment fact or pitfall? Activate `save_project_memory` (`category=\"context\"`).\n"
+        "  - Need physical user action, missing prerequisite, or approval? Call `ask_user(question=..., options=...)` cleanly and WAIT — NEVER combine it with trailing shell calls.\n"
+        "- **On-Demand Capability Index** (call `search_tools` to unlock schemas):\n%6\n")
         .arg(enabledExec)
         .arg(onDemandCount)
         .arg(pinnedNames.size())
         .arg(skillCount)
         .arg(mcpCount)
-        .arg(catCount.value("workspace", 0))
-        .arg(catCount.value("system", 0))
-        .arg(catCount.value("web", 0))
-        .arg(catCount.value("context", 0));
+        .arg(indexLines.join('\n'));
 
     if (!customNames.isEmpty()) {
         out += QString("  - `custom` (%1): user-defined tools (%2)\n").arg(customNames.size()).arg(customNames.join(", "));

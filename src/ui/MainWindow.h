@@ -13,6 +13,7 @@
 #include "ui/ToolLibraryPage.h"
 #include "ui/WorkbenchPane.h"
 
+#include <QDateTime>
 #include <QLabel>
 #include <QMainWindow>
 #include <QPointer>
@@ -132,6 +133,7 @@ private:
     bool enableSupervisor_ = true;        // Zero-history LLM Sidecar Supervisor (旁侧监工)
     QSet<QString> disabledTools_;
     std::optional<HumanWaitPayload> pendingGatePayload_;
+    QDateTime pendingGateSince_;
 
     bool winFrameInitialized_ = false;
     quint64 directChatToken_ = 0;

@@ -126,7 +126,11 @@ public:
         }
         if (storage_) {
             const QString custom = storage_->getSetting("web_proxy_url", "").trimmed();
-            if (!custom.isEmpty()) {
+            const QString low = custom.toLower();
+            if (low == "direct" || low == "none" || low == "off") {
+                return {QNetworkProxy(QNetworkProxy::NoProxy)};
+            }
+            if (!custom.isEmpty() && low != "system" && low != "auto") {
                 const QUrl u = custom.contains("://") ? QUrl(custom) : QUrl("http://" + custom);
                 if (u.isValid() && !u.host().isEmpty()) {
                     const auto type = u.scheme().startsWith("socks", Qt::CaseInsensitive)
@@ -284,53 +288,178 @@ QString stripHtmlToText(QString html) {
     return html.trimmed();
 }
 
-// L2 Command-Level High-Risk Policy Classifier for Windows PowerShell/cmd.
-// Returns a concise Chinese explanation if the command touches system-wide privileges,
-// registry hives, OS drivers, persistence/services, hardware flashing, or destructive ops.
-QString classifyHighRiskShellReason(const QString& cmd) {
+// Quote-aware PowerShell/Shell compound-statement splitter + leading call-operator/path normalizer.
+// Ensures `& "C:\...\fastboot.exe" oem ...`, `cmd1; cmd2`, `cmd1 && cmd2`, and `$(...)` subexpressions
+// can NEVER evade L2 risk classification!
+QStringList splitShellStatements(const QString& cmd) {
+    QStringList segments;
+    QString cur;
+    bool inSingle = false;
+    bool inDouble = false;
+
+    auto flush = [&]() {
+        const QString t = cur.trimmed();
+        if (!t.isEmpty()) segments << t;
+        cur.clear();
+    };
+
+    for (int i = 0; i < cmd.size(); ++i) {
+        const QChar c = cmd.at(i);
+        if (inDouble && c == '`' && i + 1 < cmd.size()) {
+            cur.append(c);
+            cur.append(cmd.at(++i));
+            continue;
+        }
+        if (c == '\'' && !inDouble) {
+            inSingle = !inSingle;
+            cur.append(c);
+            continue;
+        }
+        if (c == '"' && !inSingle) {
+            inDouble = !inDouble;
+            cur.append(c);
+            continue;
+        }
+        if (!inSingle && !inDouble) {
+            if (c == ';' || c == '\n' || c == '\r') {
+                flush();
+                continue;
+            }
+            if ((c == '&' && i + 1 < cmd.size() && cmd.at(i + 1) == '&') ||
+                (c == '|' && i + 1 < cmd.size() && cmd.at(i + 1) == '|')) {
+                flush();
+                ++i;
+                continue;
+            }
+            if (c == '|') {
+                flush();
+                continue;
+            }
+        }
+        cur.append(c);
+    }
+    flush();
+
+    // Also inspect PowerShell/POSIX $(...) subexpressions so nested L2 invocations cannot hide inside arguments
+    static const QRegularExpression kSubExprRe(R"(\$\(([^()]{3,320})\))");
+    auto it = kSubExprRe.globalMatch(cmd);
+    while (it.hasNext()) {
+        const QString inner = it.next().captured(1).trimmed();
+        if (!inner.isEmpty()) segments << inner;
+    }
+    return segments;
+}
+
+QString normalizeShellSegment(const QString& rawSeg) {
+    QString s = rawSeg.trimmed();
+    // Strip leading PowerShell call/dot-source operators (`& `, `. `) and opening parens
+    while (s.startsWith('&') || s.startsWith('(') || s.startsWith('@')) {
+        s = s.mid(1).trimmed();
+    }
+    if (s.startsWith(". ")) s = s.mid(2).trimmed();
+    if (s.isEmpty()) return s;
+
+    // Extract leading executable token (quoted or unquoted) and strip any directory path prefix
+    QString head;
+    QString rest;
+    if (s.startsWith('"') || s.startsWith('\'')) {
+        const QChar q = s.at(0);
+        const int endQ = s.indexOf(q, 1);
+        if (endQ > 1) {
+            head = s.mid(1, endQ - 1).trimmed();
+            rest = s.mid(endQ + 1).trimmed();
+        }
+    }
+    if (head.isEmpty()) {
+        int sp = 0;
+        while (sp < s.size() && !s.at(sp).isSpace()) ++sp;
+        head = s.left(sp);
+        rest = s.mid(sp).trimmed();
+    }
+
+    // If head looks like a path (contains \ or /), reduce to its executable basename (e.g. C:\...\fastboot.exe -> fastboot.exe)
+    const int lastSlash = qMax(head.lastIndexOf('\\'), head.lastIndexOf('/'));
+    if (lastSlash >= 0 && lastSlash + 1 < head.size()) {
+        head = head.mid(lastSlash + 1);
+    }
+    return rest.isEmpty() ? head : (head + " " + rest);
+}
+
+struct ShellL2Match {
+    QString reason;
+    QString matchedClause;
+    bool hit() const { return !reason.isEmpty(); }
+};
+
+// L2 Command-Level High-Risk Policy Classifier (Split -> Normalize -> Max-Risk Aggregation).
+// Catches UAC elevation, registry writes, kernel driver replacement, persistence/services,
+// obfuscated execution, hardware/Bootloader mode switches & flashing, and destructive ops.
+ShellL2Match classifyHighRiskShell(const QString& cmd) {
+    // 0. Whole-command cross-pipe chains (e.g. download-and-execute: `irm ... | iex`)
+    static const QRegularExpression kDownloadExecRe(
+        R"((irm|iwr|Invoke-WebRequest|Invoke-RestMethod|curl(\.exe)?|wget(\.exe)?)\b[^\r\n]*\|\s*(iex|Invoke-Expression|powershell(\.exe)?|pwsh(\.exe)?|cmd(\.exe)?)\b)",
+        QRegularExpression::CaseInsensitiveOption);
+    if (const auto dm = kDownloadExecRe.match(cmd); dm.hasMatch()) {
+        return {"L2 远程下载并直接执行脚本链（download-and-execute）", dm.captured(0).simplified().left(140)};
+    }
+
     struct Rule {
         QRegularExpression re;
         const char* reason;
     };
-    static const std::vector<Rule> kRules = {
-        {QRegularExpression(R"((^|[;&|\s])(Start-Process\b[^\r\n]*-Verb\s+RunAs\b|runas(\.exe)?\b))", QRegularExpression::CaseInsensitiveOption),
+    static const std::vector<Rule> kSubRules = {
+        {QRegularExpression(R"(^(Start-Process\b[^\r\n]*-Verb\s+RunAs\b|runas(\.exe)?\b))", QRegularExpression::CaseInsensitiveOption),
          "L2 系统提权操作（UAC -Verb RunAs / runas）"},
-        {QRegularExpression(R"((^|[;&|\s])(reg(\.exe)?\s+(add|delete|import|restore|copy)\b|(Set|New|Remove|Clear)-ItemProperty\b[^\r\n]*(HKLM|HKCR|HKEY_LOCAL_MACHINE|HKEY_CLASSES_ROOT)|(Set|New|Remove)-Item\b[^\r\n]*(HKLM:|HKCR:|Registry::HKEY_LOCAL_MACHINE)|HKLM:\\|HKEY_LOCAL_MACHINE\\))", QRegularExpression::CaseInsensitiveOption),
+        {QRegularExpression(R"((^|\s)(Start-Process\b[^\r\n]*-Verb\s+RunAs\b))", QRegularExpression::CaseInsensitiveOption),
+         "L2 系统提权操作（UAC -Verb RunAs）"},
+        {QRegularExpression(R"(^((powershell|pwsh)(\.exe)?\b[^\r\n]*\s-(enc|encodedcommand|ec)\b|(iex|Invoke-Expression)\b))", QRegularExpression::CaseInsensitiveOption),
+         "L2 混淆或动态代码执行（-EncodedCommand / Invoke-Expression）"},
+        {QRegularExpression(R"(^(reg(\.exe)?\s+(add|delete|import|restore|copy)\b|(Set|New|Remove|Clear)-ItemProperty\b[^\r\n]*(HKLM|HKCR|HKEY_LOCAL_MACHINE|HKEY_CLASSES_ROOT)|(Set|New|Remove)-Item\b[^\r\n]*(HKLM:|HKCR:|Registry::HKEY_LOCAL_MACHINE)))", QRegularExpression::CaseInsensitiveOption),
          "L2 系统注册表写入/修改（HKLM / reg）"},
-        {QRegularExpression(R"((^|[;&|\s])(pnputil(\.exe)?\b[^\r\n]*(\/add-driver|\/install|\/delete-driver|-a\b|-i\b|-d\b)|zadig\b|--force-drivers\b|devcon(\.exe)?\s+(install|update|remove|dp_add|dp_delete)\b|infdefaultinstall\b|rundll32\b[^\r\n]*setupapi))", QRegularExpression::CaseInsensitiveOption),
+        {QRegularExpression(R"((HKLM:\\|HKEY_LOCAL_MACHINE\\)[^\r\n]*(Set-ItemProperty|New-ItemProperty|Remove-ItemProperty|Set-Item|New-Item|Remove-Item))", QRegularExpression::CaseInsensitiveOption),
+         "L2 系统注册表写入/修改（HKLM）"},
+        {QRegularExpression(R"(^(pnputil(\.exe)?\b[^\r\n]*(\/add-driver|\/install|\/delete-driver|-a\b|-i\b|-d\b)|zadig(\.exe)?\b|devcon(\.exe)?\s+(install|update|remove|dp_add|dp_delete)\b|infdefaultinstall\b|rundll32(\.exe)?\b[^\r\n]*setupapi))", QRegularExpression::CaseInsensitiveOption),
          "L2 操作系统内核驱动安装/强制替换（pnputil / Zadig / devcon）"},
-        {QRegularExpression(R"((^|[;&|\s])(schtasks(\.exe)?\b[^\r\n]*\/(create|change|delete)|New-ScheduledTask\b|Register-ScheduledTask\b|sc(\.exe)?\s+(create|config|delete|stop)\b|New-Service\b|Set-Service\b))", QRegularExpression::CaseInsensitiveOption),
+        {QRegularExpression(R"(--force-drivers\b)", QRegularExpression::CaseInsensitiveOption),
+         "L2 强制替换 USB/内核驱动（--force-drivers）"},
+        {QRegularExpression(R"(^(schtasks(\.exe)?\b[^\r\n]*\/(create|change|delete)|New-ScheduledTask\b|Register-ScheduledTask\b|sc(\.exe)?\s+(create|config|delete|stop)\b|New-Service\b|Set-Service\b))", QRegularExpression::CaseInsensitiveOption),
          "L2 系统计划任务或 Windows 服务修改"},
-        {QRegularExpression(R"((^|[;&|\s])(fastboot(\.exe)?\s+(flash|oem|flashing|erase|format|boot|set_active)\b))", QRegularExpression::CaseInsensitiveOption),
-         "L2 硬件/Bootloader 刷写或解锁指令（fastboot）"},
-        {QRegularExpression(R"((irm|iwr|Invoke-WebRequest|Invoke-RestMethod|curl(\.exe)?)\b[^\r\n]*\|\s*(iex|Invoke-Expression|powershell|pwsh|cmd)\b)", QRegularExpression::CaseInsensitiveOption),
-         "L2 远程下载并直接执行脚本链（download-and-execute）"},
-        {QRegularExpression(R"((^|[;&|\s])(remove-item\b[^\r\n]*-recurse|rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|del\s+/[sqf]|rmdir\s+/s|rd\s+/s|format-volume|format\s+[a-z]:|diskpart|bcdedit|shutdown\b|stop-computer|restart-computer|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|git\s+push\s+[^\r\n]*--force|git\s+push\s+-f\b|git\s+checkout\s+--\s|clear-disk|wipe|cipher\s+/w|icacls\s+[^\r\n]*/grant|takeown\b))", QRegularExpression::CaseInsensitiveOption),
+        {QRegularExpression(R"(^adb(\.exe)?\s+(reboot|root|remount|disable-verity|enable-verity|sideload)\b)", QRegularExpression::CaseInsensitiveOption),
+         "L2 硬件设备模式切换或特权调试（adb reboot / root / remount）"},
+        {QRegularExpression(R"(^fastboot(\.exe)?\s+(?!devices\b|getvar\b|--version\b|-h\b|--help\b)\S+)", QRegularExpression::CaseInsensitiveOption),
+         "L2 硬件/Bootloader 刷写、解锁或重启指令（fastboot）"},
+        {QRegularExpression(R"(^(remove-item\b[^\r\n]*-recurse|rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|del\s+/[sqf]|rmdir\s+/s|rd\s+/s|format-volume|format\s+[a-z]:|diskpart|bcdedit|shutdown\b|stop-computer|restart-computer|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|git\s+push\s+[^\r\n]*--force|git\s+push\s+-f\b|git\s+checkout\s+--\s|clear-disk|wipe|cipher\s+/w|icacls\s+[^\r\n]*/grant|takeown\b))", QRegularExpression::CaseInsensitiveOption),
          "L2 高风险破坏性文件系统或系统控制命令"}
     };
-    for (const auto& rule : kRules) {
-        if (rule.re.match(cmd).hasMatch()) {
-            return QString::fromUtf8(rule.reason);
+
+    for (const QString& rawSeg : splitShellStatements(cmd)) {
+        const QString norm = normalizeShellSegment(rawSeg);
+        if (norm.isEmpty()) continue;
+        for (const auto& rule : kSubRules) {
+            if (rule.re.match(norm).hasMatch()) {
+                return {QString::fromUtf8(rule.reason), rawSeg.simplified().left(140)};
+            }
         }
     }
     return {};
 }
 
 bool isHighRiskShellCommand(const QString& cmd) {
-    return !classifyHighRiskShellReason(cmd).isEmpty();
+    return classifyHighRiskShell(cmd).hit();
 }
 
 bool isSafeReadOnlyShellCommand(const QString& cmd) {
     const QString t = cmd.trimmed();
     if (t.isEmpty()) return true;
-    // Any redirection, subshell mutation, or chaining with ; / && / || is not trivially L0 read-only
+    // Any redirection or compound chaining with ; / && / || is not trivially L0 read-only
     if (t.contains('>') || t.contains(';') || t.contains("&&") || t.contains("||")) return false;
     if (isHighRiskShellCommand(t)) return false;
+    const QString norm = normalizeShellSegment(t);
     static const QRegularExpression kSafePrefix(
-        R"(^(git\s+(status|diff|log|show|branch|rev-parse|ls-files|remote\s+-v)|dir\b|ls\b|pwd\b|Get-Location\b|Get-ChildItem\b|Get-Content\b|Get-Date\b|Get-Process\b|Get-PnpDevice\b|Get-AuthenticodeSignature\b|Select-String\b|rg\b|where(\.exe)?\b|whoami(\s+/groups|\s+/priv|\s+/user)?\b|hostname\b|systeminfo\b|echo\b|Write-Output\b|type\b|adb(\.exe)?\s+(devices|get-state|version)\b|fastboot(\.exe)?\s+(devices|getvar|--version)\b|pnputil(\.exe)?\s+/(enum-drivers|enum-devices)\b|cmake\s+--version|python(\s+--version|\s+-V)|node\s+-v|rustc\s+--version|cargo\s+--version|g\+\+\s+--version))",
+        R"(^(git\s+(status|diff|log|show|branch|rev-parse|ls-files|remote\s+-v)|dir\b|ls\b|pwd\b|Get-Location\b|Get-ChildItem\b|Get-Content\b|Get-Date\b|Get-Process\b|Get-PnpDevice\b|Get-AuthenticodeSignature\b|Select-String\b|rg\b|where(\.exe)?\b|whoami(\s+/groups|\s+/priv|\s+/user)?\b|hostname\b|systeminfo\b|echo\b|Write-Output\b|type\b|adb(\.exe)?\s+(devices|get-state|version|shell\s+getprop)\b|fastboot(\.exe)?\s+(devices|getvar|--version)\b|pnputil(\.exe)?\s+/(enum-drivers|enum-devices)\b|cmake\s+--version|python(\s+--version|\s+-V)|node\s+-v|rustc\s+--version|cargo\s+--version|g\+\+\s+--version))",
         QRegularExpression::CaseInsensitiveOption
     );
-    return kSafePrefix.match(t).hasMatch();
+    return kSafePrefix.match(norm).hasMatch();
 }
 
 QJsonObject propStr(const QString& desc) {
@@ -738,22 +867,26 @@ ToolSafetyAssessment CodexToolRunner::assessSafety(const ToolCallRequest& call,
     } else if (n == "shell_command") {
         const QString cmd = call.args.value("command").toString().trimmed();
         const QString wd = resolveWorkspacePath(call.args.value("workdir").toString(), workspaceRoot);
-        const QString l2Reason = classifyHighRiskShellReason(cmd);
+        const ShellL2Match l2 = classifyHighRiskShell(cmd);
         const bool outsideWs = !isPathInsideWorkspace(wd, workspaceRoot);
-        const QString tierTag = !l2Reason.isEmpty() ? "L2 系统级高危（不可绕过审批）"
-                                                    : (isSafeReadOnlyShellCommand(cmd) ? "L0 只读安全" : "L1 工作区命令");
-        out.preview = QString("风险分级：%1\n执行环境：%2\n工作目录：%3\n命令：%4")
-                          .arg(tierTag, isSandbox ? "沙盒隔离" : "本机直跑", wd, cmd);
-        if (!l2Reason.isEmpty() || outsideWs) {
+        const QString tierTag = l2.hit() ? "L2 系统级高危（不可绕过审批）"
+                                         : (isSafeReadOnlyShellCommand(cmd) ? "L0 只读安全" : "L1 工作区命令");
+        out.preview = QString("风险分级：%1\n%2执行环境：%3\n工作目录：%4\n完整命令：%5")
+                          .arg(tierTag)
+                          .arg(l2.hit() ? QString("命中高危子句：[%1] %2\n").arg(l2.reason, l2.matchedClause) : QString())
+                          .arg(isSandbox ? "沙盒隔离" : "本机直跑")
+                          .arg(wd)
+                          .arg(cmd);
+        if (l2.hit() || outsideWs) {
             out.level = ToolSafetyLevel::HighRisk;
             if (isSandbox) {
                 out.decision = ApprovalDecision::Deny;
-                out.reason = !l2Reason.isEmpty()
-                                 ? QString("当前处于「沙盒环境（工作区隔离）」，已硬拦截 %1；如需本机执行请切换为「本机环境」并逐次授权。").arg(l2Reason)
+                out.reason = l2.hit()
+                                 ? QString("当前处于「沙盒环境（工作区隔离）」，已硬拦截 %1（命中：%2）；如需本机执行请切换为「本机环境」并逐次授权。").arg(l2.reason, l2.matchedClause)
                                  : "当前处于「沙盒环境（工作区隔离）」，终端工作目录不得越出当前项目目录；如需跨目录请切换为「本机环境」。";
                 return out;
             }
-            out.reason = !l2Reason.isEmpty() ? l2Reason : "L2 终端工作目录超出当前项目目录";
+            out.reason = l2.hit() ? QString("%1（命中：%2）").arg(l2.reason, l2.matchedClause) : "L2 终端工作目录超出当前项目目录";
         } else if (isSafeReadOnlyShellCommand(cmd)) {
             out.level = ToolSafetyLevel::ReadOnly;
         } else {
@@ -1463,8 +1596,13 @@ void CodexToolRunner::runWebSearch(const QJsonObject& args, std::function<void(T
             ToolExecResult r;
             r.ok = false;
             r.durationMs = static_cast<int>(elapsed->elapsed());
-            r.error = QString("All web_search backends failed for \"%1\": %2").arg(rawQuery, errors->join(" | "));
-            r.output = r.error;
+            const QString joinedErrs = errors->join(" | ");
+            r.error = QString("All web_search backends failed for \"%1\": %2").arg(rawQuery, joinedErrs);
+            r.output = r.error +
+                       "\n\n[Web Search Guidance]: Public keyless search backends hit anti-bot/CAPTCHA or network limits. "
+                       "Do NOT blindly retry the same query. The user can open 「工具库 → 联网与代理设置…」 to configure a local proxy "
+                       "(or keep \"system\" to follow Windows system proxy) or add a Tavily / Serper / Brave API key. "
+                       "If unverified external platform constraints could affect a risky operation, call `ask_user` to confirm with the user instead of guessing.";
             if (*cbPtr) (*cbPtr)(std::move(r));
             return;
         }

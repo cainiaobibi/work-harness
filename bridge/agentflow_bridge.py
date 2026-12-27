@@ -139,7 +139,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "providerId": {"type": "string"},
                 "modelOverride": {"type": "string"},
                 "cliCommand": {"type": "string"},
-                "webProxyUrl": {"type": "string"},
+                "webProxyUrl": {"type": "string", "description": "External proxy for web_search/web_fetch: '' or 'system' (auto-follow Windows proxy), 'direct' (no proxy), or 'http://host:port' / 'socks5://host:port'."},
                 "webSearchSearxngUrl": {"type": "string"},
                 "webSearchTavilyKey": {"type": "string"},
                 "webSearchSerperKey": {"type": "string"},
@@ -256,12 +256,16 @@ MCP_TOOLS: list[dict[str, Any]] = [
     # --- 4. Self-Context, Compaction & Project Memories ---
     {
         "name": "agentflow_get_thread_turns",
-        "description": "Read persisted lossless tool-execution turns (context_turns) of a thread, or inspect one specific turnNo in full.",
+        "description": "Read persisted lossless tool-execution turns (context_turns) of a thread with optional pagination/trimming (`tail`, `limit`, `offset`, `summaryOnly`) or inspect one specific `turnNo` in full.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "thread_id": {"type": "string", "default": "active"},
                 "turnNo": {"type": "integer", "description": "Optional 1-indexed turn number to inspect individually."},
+                "tail": {"type": "integer", "description": "Return only the latest N turns (recommended for long threads)."},
+                "limit": {"type": "integer", "description": "Maximum number of turns to return (paired with offset)."},
+                "offset": {"type": "integer", "description": "0-indexed starting offset (paired with limit)."},
+                "summaryOnly": {"type": "boolean", "default": False, "description": "If true, truncates assistantText/rawArguments/toolResults to 300 chars per item to keep output compact."},
             },
         },
     },
@@ -539,8 +543,18 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any], port: int) -> dict[str, A
 
     if name == "agentflow_get_thread_turns":
         tid = _enc_seg(args.get("thread_id", "active"))
-        tno = args.get("turnNo")
-        qs = f"?turnNo={int(tno)}" if tno is not None else ""
+        params: dict[str, str] = {}
+        if args.get("turnNo") is not None:
+            params["turnNo"] = str(int(args["turnNo"]))
+        if args.get("tail") is not None:
+            params["tail"] = str(int(args["tail"]))
+        if args.get("limit") is not None:
+            params["limit"] = str(int(args["limit"]))
+        if args.get("offset") is not None:
+            params["offset"] = str(int(args["offset"]))
+        if args.get("summaryOnly") is True:
+            params["summaryOnly"] = "1"
+        qs = ("?" + urllib.parse.urlencode(params)) if params else ""
         return call_bridge("GET", f"/api/threads/{tid}/turns{qs}", port=port)
     if name == "agentflow_get_thread_context":
         tid = _enc_seg(args.get("thread_id", "active"))
@@ -682,6 +696,10 @@ def main() -> None:
     p_gate.add_argument("--feedback", default="")
     p_turns = sub.add_parser("thread-turns")
     p_turns.add_argument("--id", default="active")
+    p_turns.add_argument("--tail", type=int, default=None)
+    p_turns.add_argument("--limit", type=int, default=None)
+    p_turns.add_argument("--offset", type=int, default=None)
+    p_turns.add_argument("--summary-only", action="store_true")
     p_ctx = sub.add_parser("thread-context")
     p_ctx.add_argument("--id", default="active")
     p_cmp = sub.add_parser("compact")
@@ -728,7 +746,17 @@ def main() -> None:
     elif args.cmd == "gate":
         res = call_bridge("POST", f"/api/threads/{_enc_seg(args.id)}/gate", {"approved": not args.reject, "feedback": args.feedback}, port=args.port)
     elif args.cmd == "thread-turns":
-        res = call_bridge("GET", f"/api/threads/{_enc_seg(args.id)}/turns", port=args.port)
+        params = {}
+        if args.tail is not None:
+            params["tail"] = str(args.tail)
+        if args.limit is not None:
+            params["limit"] = str(args.limit)
+        if args.offset is not None:
+            params["offset"] = str(args.offset)
+        if args.summary_only:
+            params["summaryOnly"] = "1"
+        qs = ("?" + urllib.parse.urlencode(params)) if params else ""
+        res = call_bridge("GET", f"/api/threads/{_enc_seg(args.id)}/turns{qs}", port=args.port)
     elif args.cmd == "thread-context":
         res = call_bridge("GET", f"/api/threads/{_enc_seg(args.id)}/context-state", port=args.port)
     elif args.cmd == "compact":

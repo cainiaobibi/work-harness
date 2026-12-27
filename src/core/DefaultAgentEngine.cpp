@@ -130,6 +130,10 @@ QString DefaultAgentEngine::buildCodexSystemPrompt(const QString& workspacePath,
         "- Be direct, concise, factual, and collaborative. Mirror the user's language (respond in Chinese when the user writes in Chinese).\n"
         "- **Standalone Tool Library (Zero-Preload)**: Capability tools live independently in the global Tool Library and are NOT pre-mounted per agent. Before writing verbose PowerShell in `shell_command` to read/write files, search code, list folders, fetch web pages, or inspect UI, ALWAYS call `search_tools(query=..., category=...)` first so the dedicated tool activates cleanly for your next turn.\n"
         "- **Human Handoff via `ask_user` (CRITICAL)**: Whenever progress requires physical user action (e.g., unlocking/confirming on a phone/tablet screen, logging in, granting external account permission, choosing between risky alternatives) OR you have hit repeated blockers, call `ask_user(question=..., options=..., reason=...)` immediately and WAIT. NEVER tell the user in prose to operate a device while also calling terminal tools in the same turn!\n"
+        "- **Pre-Flight Verification Before State Changes (CRITICAL)**: Before running ANY command that switches physical hardware/device mode, installs/replaces system drivers, alters OS/firmware state, or touches a vendor-specific workflow:\n"
+        "  1. **Verify Mechanism**: If platform or vendor constraints may apply, activate `web_search` (`search_tools(category=\"web\")`) first to confirm the official current procedure instead of relying on generic assumptions.\n"
+        "  2. **Inspect Local Environment**: Check the workspace and existing local tools before downloading third-party utilities or improvising low-level workarounds.\n"
+        "  3. **Confirm Prerequisites First**: If a prerequisite probe returns empty/`null`/unsupported, or requires user accounts, external permissions, or physical confirmation, call `ask_user` BEFORE mutating hardware/system state!\n"
         "- Always inspect real files before making claims or edits. Never invent file paths, symbols, or command outputs.\n"
         "- Prefer `list_dir`, `grep_files`, and `read_file` for workspace exploration before spawning shell commands.\n"
         "- Prefer `apply_patch` for targeted edits to existing files; use `write_file` only for creating brand-new files or full rewrites.\n"
@@ -350,12 +354,12 @@ static double jaccardSimilarity(const QSet<QString>& a, const QSet<QString>& b) 
 
 bool DefaultAgentEngine::detectStagnationSignal(const std::vector<StepRecord>& steps, QString& reasonOut) {
     reasonOut.clear();
-    if (steps.size() < 5) return false;
+    if (steps.size() < 2) return false;
 
-    // Signal A: Timeout cluster (>= 3 timeouts in the last 5 tool calls)
+    // Signal A: Early Timeout Cluster (>= 2 timeouts in the last 4 tool calls — catches device/network stalls early!)
     int recentTimeouts = 0;
-    const size_t start5 = steps.size() - 5;
-    for (size_t i = start5; i < steps.size(); ++i) {
+    const size_t start4 = (steps.size() > 4) ? (steps.size() - 4) : 0;
+    for (size_t i = start4; i < steps.size(); ++i) {
         const auto& st = steps[i];
         if (st.status != "completed" &&
             (st.rawOutput.contains("timed out", Qt::CaseInsensitive) ||
@@ -364,10 +368,12 @@ bool DefaultAgentEngine::detectStagnationSignal(const std::vector<StepRecord>& s
             ++recentTimeouts;
         }
     }
-    if (recentTimeouts >= 3) {
-        reasonOut = QString("最近 5 次工具调用中出现 %1 次超时").arg(recentTimeouts);
+    if (recentTimeouts >= 2) {
+        reasonOut = QString("最近 %1 次工具调用中出现 %2 次超时").arg(steps.size() - start4).arg(recentTimeouts);
         return true;
     }
+
+    if (steps.size() < 5) return false;
 
     // Signal B: Failure cluster (>= 4 failures in the last 6 tool calls)
     if (steps.size() >= 6) {
@@ -511,9 +517,10 @@ void DefaultAgentEngine::runSidecarSupervisorAsync(const QString& triggerReason,
         "Your ONLY job is to distinguish **genuine multi-step progress** from a **meaningless spin loop / blocked dead end**.\n\n"
         "Core rules:\n"
         "1. NEVER interrupt healthy progress! If the agent is editing different files, progressing through milestones, running new tests, or exploring genuinely different hypotheses, you MUST return `verdict: \"continue\"`.\n"
-        "2. Return `verdict: \"steer\"` ONLY when the agent is repeating a broken tactic (e.g., tweaking sequential suffixes like FB1..FBX on the same failing API, re-running identical failing commands, or abusing shell instead of checking docs) AND a concrete different technical approach is viable.\n"
-        "3. Return `verdict: \"ask_user\"` when forward progress clearly depends on the human (e.g., operating a physical phone/tablet screen, logging into an external account, granting hardware/OS permission, or confirming an ambiguous goal).\n"
+        "2. Return `verdict: \"steer\"` ONLY when the agent is repeating a broken tactic (e.g., tweaking sequential suffixes like FB1..FBX on the same failing API, re-running identical failing commands, fighting a platform/vendor hard constraint after skipped prerequisites, or abusing shell instead of checking docs) AND a concrete different technical approach is viable.\n"
+        "3. Return `verdict: \"ask_user\"` when forward progress clearly depends on the human (e.g., operating a physical phone/tablet screen, verifying platform/account prerequisites that returned null/unsupported, logging into an external account, granting hardware/OS permission, or confirming an ambiguous goal).\n"
         "4. Return `verdict: \"abort_spin\"` when the agent is trapped in repeated timeouts/errors with zero forward progress and no viable autonomous escape.\n\n"
+        "Always perform a **Premise & Platform-Constraint Check**: ask whether the current strategy is fighting an external platform lock/prerequisite that cannot be bypassed by low-level retries.\n"
         "Output ONLY one compact JSON object (no markdown fences, no commentary outside JSON). Use the user's language (Chinese if the goal is Chinese) for `diagnosis`, `guidance`, and `options`:\n"
         "{\"verdict\":\"continue|steer|ask_user|abort_spin\",\"progress_made\":true,\"diagnosis\":\"简明诊断\",\"guidance\":\"给智能体的纠偏指令或给用户的清晰提问\",\"options\":[\"可选方案1\",\"可选方案2\"]}"
     );
@@ -757,12 +764,22 @@ void DefaultAgentEngine::requestNextModelTurn() {
     if (!running_) return;
 
     // LLM Sidecar Supervisor ("旁侧监工"): NEVER limits genuine progress, ONLY stops/steers meaningless spin loops!
-    if (config_.subagentDepth == 0 && config_.enableSupervisor && !supervisorAuditing_ && roundCount_ >= 4) {
+    if (config_.subagentDepth == 0 && config_.enableSupervisor && !supervisorAuditing_ && roundCount_ >= 2) {
         QString stagReason;
-        const bool reactiveHit = (roundCount_ - lastSupervisorAuditRound_ >= 3) &&
+        const bool reactiveHit = (roundCount_ - lastSupervisorAuditRound_ >= 2) &&
                                  detectStagnationSignal(toolSteps_, stagReason);
-        const bool periodicHit = (!reactiveHit && (roundCount_ % 15 == 0) && lastSupervisorAuditRound_ < roundCount_);
+        const bool periodicHit = (!reactiveHit && roundCount_ >= 15 && (roundCount_ % 15 == 0) && lastSupervisorAuditRound_ < roundCount_);
         if (reactiveHit || periodicHit) {
+            if (reactiveHit) {
+                // Zero-token automatic <graph> deadend recording so working graph never stays empty during stalls!
+                const QString lastLbl = toolSteps_.empty() ? QString() : toolSteps_.back().nodeLabel.left(120);
+                contextEngine_.upsertSystemGraphNode(
+                    QString("dead_%1").arg(roundCount_),
+                    "deadend",
+                    QString("Stall signal: %1%2").arg(stagReason, lastLbl.isEmpty() ? QString() : QString(" | last: %1").arg(lastLbl)),
+                    "supervisor");
+                staleGraphRounds_ = 0;
+            }
             supervisorAuditing_ = true;
             lastSupervisorAuditRound_ = roundCount_;
             const QString triggerDesc = reactiveHit
@@ -1255,6 +1272,14 @@ void DefaultAgentEngine::submitApproval(bool approved, const QString& feedback) 
         if (config_.subagentDepth == 0) {
             emit nodeLogAppended("da_gate", "人工协同提问",
                                  QString("用户已回复：%1").arg(tr.output.left(180)), false);
+            if (!feedback.trimmed().isEmpty()) {
+                contextEngine_.upsertSystemGraphNode(
+                    QString("usr_%1").arg(roundCount_),
+                    "finding",
+                    QString("User replied: %1").arg(feedback.trimmed().left(240)),
+                    "ask_user");
+                staleGraphRounds_ = 0;
+            }
         }
         recordToolResultAndAdvance(call, tr, "已回复");
         return;
@@ -1547,6 +1572,16 @@ void DefaultAgentEngine::executeCurrentToolCall(bool fromGate) {
         if (!running_ || token != runToken_) return;
         if (res.hasPlanUpdate) {
             emit planUpdated(res.planExplanation, res.planItems);
+            if (config_.subagentDepth == 0) {
+                QStringList parts;
+                for (const auto& item : res.planItems) {
+                    parts << QString("[%1] %2").arg(item.status, item.step);
+                }
+                if (!parts.isEmpty()) {
+                    contextEngine_.upsertSystemGraphNode("plan_cur", "plan", parts.join(" ; ").left(300), "update_plan");
+                    staleGraphRounds_ = 0;
+                }
+            }
         }
         recordToolResultAndAdvance(call, res, res.ok ? "完成" : "失败");
     }, config_.executionEnv);
@@ -2269,26 +2304,45 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
             ToolCallRequest{"s6", "shell_command", {{"command", "Get-PnpDevice -PresentOnly | Select-Object Status,InstanceId"}}, {}}, ws, "ask", "local");
         const auto pAskUser = CodexToolRunner::assessSafety(
             ToolCallRequest{"s7", "ask_user", {{"question", "请在平板上按音量键确认解锁"}}, {}}, ws, "readonly", "sandbox");
+        // P0-1: Compound PowerShell statements, quoted absolute paths, adb reboot, fastboot oem/reboot, -EncodedCommand
+        const auto pCompoundAdb = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s8", "shell_command", {{"command", "& \"C:\\platform-tools\\adb.exe\" reboot bootloader; Start-Sleep -Seconds 8; & fastboot devices"}}, {}}, ws, "auto", "local");
+        const auto pCompoundFb = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s9", "shell_command", {{"command", "& fastboot devices; & \"C:\\sdk\\fastboot.exe\" oem device-info"}}, {}}, ws, "auto", "local");
+        const auto pEncPs = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s10", "shell_command", {{"command", "powershell -EncodedCommand ZQBjAGgAbwA="}}, {}}, ws, "auto", "local");
+        const auto pL0Adb = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s11", "shell_command", {{"command", "& \"C:\\platform-tools\\adb.exe\" devices -l"}}, {}}, ws, "ask", "local");
+        const auto pL0Prop = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s12", "shell_command", {{"command", "adb shell getprop ro.product.model"}}, {}}, ws, "ask", "local");
+        const auto pL0Fb = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s13", "shell_command", {{"command", "fastboot devices"}}, {}}, ws, "ask", "local");
         allOk &= check(pRunAs.level == ToolSafetyLevel::HighRisk && pRunAs.decision == ApprovalDecision::RequireApproval &&
                        pHklm.level == ToolSafetyLevel::HighRisk && pHklm.decision == ApprovalDecision::RequireApproval &&
                        pDriver.level == ToolSafetyLevel::HighRisk && pDriver.decision == ApprovalDecision::RequireApproval &&
                        pZadig.level == ToolSafetyLevel::HighRisk && pZadig.decision == ApprovalDecision::RequireApproval &&
                        pFastboot.level == ToolSafetyLevel::HighRisk && pFastboot.decision == ApprovalDecision::RequireApproval &&
                        pL0.level == ToolSafetyLevel::ReadOnly && pL0.decision == ApprovalDecision::Allow &&
-                       pAskUser.level == ToolSafetyLevel::ReadOnly && pAskUser.decision == ApprovalDecision::Allow,
-                       "Security L0/L1/L2 classifier: blocks/approves UAC RunAs, HKLM reg, pnputil, Zadig, fastboot; allows L0 Get-PnpDevice & ask_user");
+                       pAskUser.level == ToolSafetyLevel::ReadOnly && pAskUser.decision == ApprovalDecision::Allow &&
+                       pCompoundAdb.level == ToolSafetyLevel::HighRisk && pCompoundAdb.decision == ApprovalDecision::RequireApproval && pCompoundAdb.preview.contains("命中高危子句") &&
+                       pCompoundFb.level == ToolSafetyLevel::HighRisk && pCompoundFb.decision == ApprovalDecision::RequireApproval &&
+                       pEncPs.level == ToolSafetyLevel::HighRisk && pEncPs.decision == ApprovalDecision::RequireApproval &&
+                       pL0Adb.level == ToolSafetyLevel::ReadOnly && pL0Adb.decision == ApprovalDecision::Allow &&
+                       pL0Prop.level == ToolSafetyLevel::ReadOnly && pL0Prop.decision == ApprovalDecision::Allow &&
+                       pL0Fb.level == ToolSafetyLevel::ReadOnly && pL0Fb.decision == ApprovalDecision::Allow,
+                       "Security L0/L1/L2 compound classifier: catches & quoted-path adb reboot / fastboot oem / -EncodedCommand / RunAs / HKLM / drivers; allows L0 adb devices/getprop & fastboot devices");
 
-        // 9b. Semantic Stagnation Detector (catches timeouts & FB1..FB5 C# spin, NEVER false-triggers on real diverse progress!)
-        std::vector<StepRecord> timeoutSteps;
-        for (int i = 0; i < 5; ++i) {
+        // 9b. Semantic Stagnation Detector (catches early 2-of-4 timeouts & FB1..FB5 C# spin, NEVER false-triggers on real diverse progress!)
+        std::vector<StepRecord> earlyTimeoutSteps;
+        for (int i = 0; i < 3; ++i) {
             StepRecord sr;
-            sr.nodeLabel = "shell_command · fastboot oem unlock";
-            sr.status = (i < 3) ? "failed" : "completed";
-            sr.rawOutput = (i < 3) ? "Command timed out after 30s" : "OK";
-            timeoutSteps.push_back(sr);
+            sr.nodeLabel = "shell_command · fastboot oem device-info";
+            sr.status = (i < 2) ? "failed" : "completed";
+            sr.rawOutput = (i < 2) ? "Command timed out after 30s" : "OK";
+            earlyTimeoutSteps.push_back(sr);
         }
         QString reason1;
-        const bool hitTimeout = DefaultAgentEngine::detectStagnationSignal(timeoutSteps, reason1);
+        const bool hitTimeout = DefaultAgentEngine::detectStagnationSignal(earlyTimeoutSteps, reason1);
 
         std::vector<StepRecord> spinSteps;
         for (int i = 1; i <= 5; ++i) {
@@ -2364,22 +2418,57 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
                            .arg(rawSetting.left(6))
                            .arg(loadedProv.has_value() ? 1 : 0));
 
-        // 9g. Storage auto-heals poisoned workflow_id='builtin_default_agent' threads back to '' (DefaultAgentEngine)
+        // 9g. Storage auto-heals poisoned workflow_id='builtin_default_agent' threads AND orphaned 'running' runs + run_steps nonNull persistence!
         {
             const QString healDbPath = QDir(ws).filePath("heal_default_wf.db");
+            QString orphanRunId;
+            QString cleanRunId;
             {
                 Storage s1(healDbPath);
                 s1.init();
                 s1.saveProject(ProjectRecord{"p_heal", "HealProj", ws, {}, {}});
                 s1.saveThread(ThreadRecord{"t_heal", "p_heal", "HealThread", "builtin_default_agent", "sandbox", {}, {}});
+                // Test run_steps persistence when optional QString fields are default NULL!
+                cleanRunId = s1.createRun("wf_1", "TestWF", "sandbox", QJsonObject{{"text", "hi"}});
+                StepRecord st1;
+                st1.stepIndex = 1;
+                st1.nodeId = "n1";
+                st1.nodeType = NodeType::Start;
+                st1.nodeLabel = "Start";
+                s1.appendStep(cleanRunId, st1);
+                s1.updateRunStatus(cleanRunId, "completed", QJsonObject{{"text", "done"}}); // default NULL error!
+                // Create an orphaned 'running' run
+                orphanRunId = s1.createRun("wf_1", "TestWF", "sandbox", QJsonObject{{"text", "crash"}});
             }
             {
                 Storage s2(healDbPath);
                 s2.init();
-                const auto healed = s2.getThread("t_heal");
-                allOk &= check(healed.has_value() && healed->workflowId.isEmpty(),
-                               "Storage auto-heal: resets poisoned workflow_id='builtin_default_agent' back to '' (real DefaultAgentEngine)");
+                const auto healedThr = s2.getThread("t_heal");
+                const auto cleanRun = s2.getRun(cleanRunId);
+                const auto orphanRun = s2.getRun(orphanRunId);
+                allOk &= check(healedThr.has_value() && healedThr->workflowId.isEmpty() &&
+                               cleanRun.has_value() && cleanRun->status == "completed" && !cleanRun->finishedAt.isEmpty() && cleanRun->steps.size() == 1 &&
+                               orphanRun.has_value() && orphanRun->status == "interrupted" && !orphanRun->finishedAt.isEmpty(),
+                               "Storage P1-1: run_steps + updateRunStatus nonNull persistence, zombie run recovery ('interrupted') & poisoned thread auto-heal");
             }
+        }
+
+        // 9h. P1-2 Decoupled Directory Index + P1-3 Zero-Token System <graph> Milestone Upsert
+        {
+            Storage idxStore(QDir(ws).filePath("idx_graph_test.db"));
+            idxStore.init();
+            const QString dirPrompt = ToolLibrary::buildDirectoryPrompt(&idxStore, ws, ws, ToolLibrary::buildInitialActiveSpecs(&idxStore), false);
+            idxStore.saveProject(ProjectRecord{"p_g", "GProj", ws, {}, {}});
+            idxStore.saveThread(ThreadRecord{"t_g", "p_g", "GThr", "", "sandbox", {}, {}});
+            ContextEngine gce;
+            gce.loadSession(&idxStore, "p_g", "t_g", 32000);
+            gce.upsertSystemGraphNode("usr_1", "finding", "User confirmed device screen is in FASTBOOT", "ask_user");
+            gce.upsertSystemGraphNode("dead_2", "deadend", "2 consecutive timeouts waiting for device", "supervisor");
+            ContextEngine gceReload;
+            gceReload.loadSession(&idxStore, "p_g", "t_g", 32000);
+            allOk &= check(dirPrompt.contains("`web_search`") && dirPrompt.contains("`update_plan`") && dirPrompt.contains("`read_file`") &&
+                           gceReload.activeGraphNodeCount() == 2 && gceReload.serializeGraphXml().contains("dead_2"),
+                           "P1-2/P1-3: Zero-preload directory lists exact tool index & Harness auto-graph persists across SQLite reload");
         }
 
         // 9f. Clean defaultAgentLoopBlueprint (zero red-team template leakage + real da_supervisor node + maxRetries=0)

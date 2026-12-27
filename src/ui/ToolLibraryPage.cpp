@@ -1563,8 +1563,8 @@ void ToolLibraryPage::openWebSearchSettingsDialog() {
                             storage_->getSecretSetting("web_search_brave_key", ""), "BSA...", true);
     auto* searxEd  = addRow("自建 SearXNG URL（可选）",
                             storage_->getSetting("web_search_searxng_url", ""), "https://searx.example.com", false);
-    auto* proxyEd  = addRow("外部网页访问代理（可选，留空则自动跟随 Windows 系统代理）",
-                            storage_->getSetting("web_proxy_url", ""), "例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:10808", false);
+    auto* proxyEd  = addRow("外部网页访问代理（留空或填 system 自动跟随 Windows 系统代理；填 direct 禁用代理）",
+                            storage_->getSetting("web_proxy_url", ""), "system | direct | http://127.0.0.1:7890 | socks5://127.0.0.1:10808", false);
 
     vl->addStretch(1);
 
