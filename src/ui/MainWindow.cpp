@@ -1,0 +1,2704 @@
+#include "ui/MainWindow.h"
+#include "core/Templates.h"
+#include "core/ToolLibrary.h"
+#include "ui/CleanMenu.h"
+#include "ui/Dialogs.h"
+#include "ui/VectorIcons.h"
+
+#include <cstring>
+
+#include <QAbstractButton>
+#include <QApplication>
+#include <QCursor>
+#include <QDir>
+#include <QEvent>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QKeySequence>
+#include <QMessageBox>
+#include <QSet>
+#include <QShortcut>
+#include <QShowEvent>
+#include <QVBoxLayout>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <windowsx.h>
+#include <psapi.h>
+#endif
+
+namespace af {
+
+MainWindow::MainWindow(const QString& dataDir, QWidget* parent)
+    : QMainWindow(parent),
+      dataDir_(dataDir),
+      storage_(std::make_unique<Storage>(QDir(dataDir).filePath("harness.db"))),
+      llmClient_(new LlmClient(this)),
+      defaultAgent_(new DefaultAgentEngine(llmClient_, storage_.get(), this)),
+      engine_(new ExecutionEngine(storage_.get(), llmClient_, this)),
+      architect_(new AiArchitect(storage_.get(), llmClient_, this)),
+      bridge_(new LocalBridgeServer(this)) {
+    setWindowTitle("AgentFlow");
+    setWindowIcon(renderAppLogoIcon());
+    resize(1460, 860);
+
+    if (!storage_->init()) {
+        QMessageBox::critical(this, "数据库初始化失败", storage_->lastError());
+    }
+    aiConfig_ = AiArchitectConfig::load(*storage_);
+    toolApprovalPolicy_ = storage_->getSetting("default_agent_approval", "auto");
+    if (toolApprovalPolicy_ != "auto" && toolApprovalPolicy_ != "ask" && toolApprovalPolicy_ != "readonly") {
+        toolApprovalPolicy_ = "auto";
+    }
+    reloadDisabledToolsFromLibrary();
+    contextWindowTokens_ = qBound(8192, storage_->getSetting("default_agent_context_window", "56000").toInt(), 1000000);
+    maxToolRounds_ = qBound(0, storage_->getSetting("default_agent_max_rounds", "0").toInt(), 10000);
+    enableSupervisor_ = (storage_->getSetting("default_agent_supervisor", "1") != "0");
+
+    if (storage_->listWorkflows().empty()) {
+        const auto tpls = starterTemplates();
+        if (!tpls.empty()) {
+            WorkflowRecord demo = tpls.front();
+            demo.id = "wf_demo_triangular";
+            storage_->saveWorkflow(demo);
+        }
+    }
+
+    // Exact Codex Desktop Shell:
+    //   Left: Full-height Projects & Threads Sidebar (from y=0)
+    //   Right: Unified 42px Top Bar (with on-demand "画布" toggle + window controls)
+    //          + Inner Splitter [Pure Centered Codex Chat | On-Demand Visual Workflow Canvas (HIDDEN by default!)]
+    rootSplitter_ = new QSplitter(Qt::Horizontal, this);
+    rootSplitter_->setHandleWidth(1);
+    rootSplitter_->setChildrenCollapsible(false);
+
+    sidebar_ = new SidebarPanel(rootSplitter_);
+    rootSplitter_->addWidget(sidebar_);
+
+    rightArea_ = new QWidget(rootSplitter_);
+    auto* rl = new QVBoxLayout(rightArea_);
+    rl->setContentsMargins(0, 0, 0, 0);
+    rl->setSpacing(0);
+
+    rightTopBar_ = buildRightTopBar(rightArea_);
+    rl->addWidget(rightTopBar_);
+
+    mainViewStack_ = new QStackedWidget(rightArea_);
+
+    contentSplitter_ = new QSplitter(Qt::Horizontal, mainViewStack_);
+    contentSplitter_->setHandleWidth(1);
+    contentSplitter_->setChildrenCollapsible(false);
+
+    threadPane_ = new AiCopilotPane(contentSplitter_);
+    workbench_ = new WorkbenchPane(contentSplitter_);
+    workbench_->setVisible(false); // Pure 2-Column Codex Desktop at startup! Click "画布" anytime to open!
+
+    contentSplitter_->addWidget(threadPane_);
+    contentSplitter_->addWidget(workbench_);
+    contentSplitter_->setStretchFactor(0, 1);
+    contentSplitter_->setStretchFactor(1, 1);
+    mainViewStack_->addWidget(contentSplitter_);
+
+    agentStore_ = new AgentStorePage(storage_.get(), dataDir_, mainViewStack_);
+    mainViewStack_->addWidget(agentStore_);
+    toolLibrary_ = new ToolLibraryPage(storage_.get(), llmClient_, dataDir_, mainViewStack_);
+    mainViewStack_->addWidget(toolLibrary_);
+    mainViewStack_->setCurrentWidget(contentSplitter_);
+    rl->addWidget(mainViewStack_, 1);
+
+    rootSplitter_->addWidget(rightArea_);
+    rootSplitter_->setStretchFactor(0, 0);
+    rootSplitter_->setStretchFactor(1, 1);
+    rootSplitter_->setSizes({232, 1228});
+    setCentralWidget(rootSplitter_);
+
+    wireAllSignals();
+    wireLocalBridge();
+
+    const bool savedDark = storage_->getSetting("dark_mode", "1") != "0";
+    setDarkMode(savedDark);
+    workbench_->inspector()->setProviders(storage_->listProviders());
+
+    // Pre-load default workflow into hidden canvas so clicking "画布" opens instantly with zero lag
+    const auto wfs = storage_->listWorkflows();
+    if (!wfs.empty()) loadWorkflow(wfs.front().id);
+
+    ensureDefaultProjectAndThread();
+    restartLocalBridge();
+    refreshSidebar();
+    syncSummaries();
+
+    auto* saveSc = new QShortcut(QKeySequence::Save, this);
+    connect(saveSc, &QShortcut::activated, this, [this]() {
+        if (workbench_ && !workbench_->isHidden() && workbench_->mode() == WorkbenchPane::Mode::Files) {
+            workbench_->fileViewer()->saveCurrentFile();
+        } else {
+            saveCurrentWorkflow(false);
+        }
+    });
+    auto* newThrSc = new QShortcut(QKeySequence("Ctrl+N"), this);
+    connect(newThrSc, &QShortcut::activated, this, [this]() { createNewThread(activeProject_.id); });
+    auto* filesSc = new QShortcut(QKeySequence("Ctrl+E"), this);
+    connect(filesSc, &QShortcut::activated, this, [this]() {
+        const bool alreadyFiles = workbench_ && !workbench_->isHidden() && workbench_->mode() == WorkbenchPane::Mode::Files;
+        setFilesOpen(!alreadyFiles);
+    });
+    auto* canvasSc = new QShortcut(QKeySequence("Ctrl+\\"), this);
+    connect(canvasSc, &QShortcut::activated, this, [this]() {
+        const bool alreadyCanvas = workbench_ && !workbench_->isHidden() && workbench_->mode() == WorkbenchPane::Mode::Canvas;
+        setCanvasOpen(!alreadyCanvas);
+    });
+    auto* undoSc = new QShortcut(QKeySequence::Undo, this);
+    connect(undoSc, &QShortcut::activated, this, &MainWindow::performUndo);
+    auto* redoSc = new QShortcut(QKeySequence::Redo, this);
+    connect(redoSc, &QShortcut::activated, this, &MainWindow::performRedo);
+
+    threadPane_->focusComposer();
+}
+
+MainWindow::~MainWindow() {
+    cleanupDirectCli();
+}
+
+QWidget* MainWindow::buildRightTopBar(QWidget* parent) {
+    auto* bar = new QWidget(parent);
+    bar->setObjectName("codexTopBar");
+    bar->setFixedHeight(42);
+    bar->setAttribute(Qt::WA_StyledBackground, true);
+
+    auto* tl = new QHBoxLayout(bar);
+    tl->setContentsMargins(14, 0, 6, 0);
+    tl->setSpacing(6);
+
+    expandSidebarBtn_ = new QPushButton(bar);
+    expandSidebarBtn_->setFixedSize(28, 28);
+    expandSidebarBtn_->setCursor(Qt::PointingHandCursor);
+    expandSidebarBtn_->setToolTip("展开左侧栏");
+    expandSidebarBtn_->setVisible(false);
+    connect(expandSidebarBtn_, &QPushButton::clicked, this, [this]() {
+        sidebar_->setVisible(true);
+        updateThreadBreadcrumb();
+    });
+    tl->addWidget(expandSidebarBtn_);
+
+    breadcrumbLbl_ = new QLabel("默认项目  /  新对话", bar);
+    tl->addWidget(breadcrumbLbl_);
+
+    tl->addStretch(1);
+
+    clearThreadBtn_ = new QPushButton(bar);
+    clearThreadBtn_->setFixedSize(28, 28);
+    clearThreadBtn_->setCursor(Qt::PointingHandCursor);
+    clearThreadBtn_->setToolTip("清空当前对话");
+    clearThreadBtn_->setVisible(false);
+    connect(clearThreadBtn_, &QPushButton::clicked, this, [this]() {
+        if (QMessageBox::question(this, "清空当前对话",
+                                  "将清空当前对话的所有消息与工具上下文记录（不可撤销），确定继续？",
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+            return;
+        }
+        storage_->clearThreadMessages(activeThread_.id);
+        threadPane_->loadThreadMessages({});
+        clearThreadBtn_->setVisible(false);
+    });
+    tl->addWidget(clearThreadBtn_);
+
+    // Quiet Codex-style "文件" + "画布" right-pane mode toggles
+    toggleFilesBtn_ = new QPushButton("  文件", bar);
+    toggleFilesBtn_->setFixedHeight(28);
+    toggleFilesBtn_->setCursor(Qt::PointingHandCursor);
+    toggleFilesBtn_->setToolTip("在右侧打开 / 收起工作区文件查看器 (Ctrl+E)");
+    connect(toggleFilesBtn_, &QPushButton::clicked, this, [this]() {
+        const bool alreadyFiles = workbench_ && !workbench_->isHidden() && workbench_->mode() == WorkbenchPane::Mode::Files;
+        setFilesOpen(!alreadyFiles);
+    });
+    tl->addWidget(toggleFilesBtn_);
+
+    toggleCanvasBtn_ = new QPushButton("  画布", bar);
+    toggleCanvasBtn_->setFixedHeight(28);
+    toggleCanvasBtn_->setCursor(Qt::PointingHandCursor);
+    toggleCanvasBtn_->setToolTip("打开 / 收起智能体画布 (Ctrl+\\)");
+    connect(toggleCanvasBtn_, &QPushButton::clicked, this, [this]() {
+        const bool alreadyCanvas = workbench_ && !workbench_->isHidden() && workbench_->mode() == WorkbenchPane::Mode::Canvas;
+        setCanvasOpen(!alreadyCanvas);
+    });
+    tl->addWidget(toggleCanvasBtn_);
+
+    tl->addSpacing(4);
+    winSep_ = new QWidget(bar);
+    winSep_->setFixedSize(1, 16);
+    tl->addWidget(winSep_);
+    tl->addSpacing(2);
+
+    minBtn_ = new QPushButton(bar);
+    minBtn_->setFixedSize(32, 32);
+    minBtn_->setCursor(Qt::PointingHandCursor);
+    minBtn_->setToolTip("最小化");
+    minBtn_->setIconSize(QSize(13, 13));
+    connect(minBtn_, &QPushButton::clicked, this, &QWidget::showMinimized);
+
+    maxBtn_ = new QPushButton(bar);
+    maxBtn_->setFixedSize(32, 32);
+    maxBtn_->setCursor(Qt::PointingHandCursor);
+    maxBtn_->setToolTip("最大化");
+    maxBtn_->setIconSize(QSize(13, 13));
+    connect(maxBtn_, &QPushButton::clicked, this, [this]() {
+        if (isMaximized()) showNormal();
+        else showMaximized();
+    });
+
+    closeBtn_ = new QPushButton(bar);
+    closeBtn_->setFixedSize(32, 32);
+    closeBtn_->setCursor(Qt::PointingHandCursor);
+    closeBtn_->setToolTip("关闭");
+    closeBtn_->setIconSize(QSize(13, 13));
+    connect(closeBtn_, &QPushButton::clicked, this, &QWidget::close);
+
+    tl->addWidget(minBtn_);
+    tl->addWidget(maxBtn_);
+    tl->addWidget(closeBtn_);
+    return bar;
+}
+
+void MainWindow::showEvent(QShowEvent* event) {
+    QMainWindow::showEvent(event);
+#ifdef Q_OS_WIN
+    if (!winFrameInitialized_) {
+        winFrameInitialized_ = true;
+        const HWND hwnd = reinterpret_cast<HWND>(winId());
+        if (hwnd) {
+            LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+            style |= (WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+            SetWindowLongW(hwnd, GWL_STYLE, style);
+
+            HMODULE dwm = GetModuleHandleW(L"dwmapi.dll");
+            if (!dwm) dwm = LoadLibraryW(L"dwmapi.dll");
+            if (dwm) {
+                struct DwmMargins { int l, r, t, b; };
+                using ExtendFn = HRESULT(WINAPI*)(HWND, const DwmMargins*);
+                const FARPROC rawE = GetProcAddress(dwm, "DwmExtendFrameIntoClientArea");
+                ExtendFn extendFrame = nullptr;
+                std::memcpy(&extendFrame, &rawE, sizeof(extendFrame));
+                if (extendFrame) {
+                    const DwmMargins m{0, 0, 1, 0};
+                    extendFrame(hwnd, &m);
+                }
+                using SetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+                const FARPROC rawA = GetProcAddress(dwm, "DwmSetWindowAttribute");
+                SetAttrFn setAttr = nullptr;
+                std::memcpy(&setAttr, &rawA, sizeof(setAttr));
+                if (setAttr) {
+                    const DWORD roundPref = 2;
+                    setAttr(hwnd, 33, &roundPref, sizeof(roundPref));
+                }
+            }
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+#endif
+    applyWinTitleBarTheme();
+    updateWindowControlIcons();
+}
+
+void MainWindow::changeEvent(QEvent* event) {
+    QMainWindow::changeEvent(event);
+    if (event && event->type() == QEvent::WindowStateChange) updateWindowControlIcons();
+}
+
+bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result) {
+#ifdef Q_OS_WIN
+    if (eventType == "windows_generic_MSG" || eventType == "windows_dispatcher_MSG") {
+        auto* msg = static_cast<MSG*>(message);
+        if (msg->message == WM_NCCALCSIZE) {
+            if (msg->wParam == TRUE) {
+                auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(msg->lParam);
+                if (IsZoomed(msg->hwnd)) {
+                    HMONITOR mon = MonitorFromWindow(msg->hwnd, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (GetMonitorInfoW(mon, &mi)) params->rgrc[0] = mi.rcWork;
+                }
+            }
+            *result = 0;
+            return true;
+        }
+        if (msg->message == WM_NCHITTEST) {
+            const int physX = GET_X_LPARAM(msg->lParam);
+            const int physY = GET_Y_LPARAM(msg->lParam);
+            RECT wr{};
+            GetWindowRect(msg->hwnd, &wr);
+
+            const bool maximized = IsZoomed(msg->hwnd) != FALSE;
+            if (!maximized) {
+                const int border = qMax(6, qRound(6.0 * devicePixelRatioF()));
+                const bool left   = (physX >= wr.left && physX < wr.left + border);
+                const bool right  = (physX < wr.right && physX >= wr.right - border);
+                const bool top    = (physY >= wr.top && physY < wr.top + border);
+                const bool bottom = (physY < wr.bottom && physY >= wr.bottom - border);
+
+                if (top && left)     { *result = HTTOPLEFT;     return true; }
+                if (top && right)    { *result = HTTOPRIGHT;    return true; }
+                if (bottom && left)  { *result = HTBOTTOMLEFT;  return true; }
+                if (bottom && right) { *result = HTBOTTOMRIGHT; return true; }
+                if (left)            { *result = HTLEFT;        return true; }
+                if (right)           { *result = HTRIGHT;       return true; }
+                if (top)             { *result = HTTOP;         return true; }
+                if (bottom)          { *result = HTBOTTOM;      return true; }
+            }
+
+            const QPoint local = mapFromGlobal(QCursor::pos());
+            if (local.y() >= 0 && local.y() < 42) {
+                QWidget* w = childAt(local);
+                bool interactive = false;
+                while (w && w != this) {
+                    if (qobject_cast<QAbstractButton*>(w) || qobject_cast<QSplitterHandle*>(w)) {
+                        interactive = true;
+                        break;
+                    }
+                    w = w->parentWidget();
+                }
+                if (!interactive) {
+                    *result = HTCAPTION;
+                    return true;
+                }
+            }
+            *result = HTCLIENT;
+            return true;
+        }
+    }
+#endif
+    return QMainWindow::nativeEvent(eventType, message, result);
+}
+
+void MainWindow::applyWinTitleBarTheme() {
+#ifdef Q_OS_WIN
+    const HWND hwnd = reinterpret_cast<HWND>(winId());
+    if (!hwnd) return;
+    HMODULE dwm = GetModuleHandleW(L"dwmapi.dll");
+    if (!dwm) dwm = LoadLibraryW(L"dwmapi.dll");
+    if (!dwm) return;
+
+    using DwmSetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    const FARPROC rawFn = GetProcAddress(dwm, "DwmSetWindowAttribute");
+    DwmSetAttrFn setAttr = nullptr;
+    std::memcpy(&setAttr, &rawFn, sizeof(setAttr));
+    if (!setAttr) return;
+
+    const BOOL darkMode = theme_.dark ? TRUE : FALSE;
+    setAttr(hwnd, 20, &darkMode, sizeof(darkMode));
+    const COLORREF borderRef = RGB(theme_.border.red(), theme_.border.green(), theme_.border.blue());
+    setAttr(hwnd, 34, &borderRef, sizeof(borderRef));
+#endif
+}
+
+void MainWindow::updateWindowControlIcons() {
+    const auto& th = theme_;
+    if (minBtn_) minBtn_->setIcon(renderVectorIcon(IconId::WinMinimize, th.inkSecondary, 14));
+    if (maxBtn_) {
+        maxBtn_->setIcon(renderVectorIcon(isMaximized() ? IconId::WinRestore : IconId::WinMaximize, th.inkSecondary, 14));
+        maxBtn_->setToolTip(isMaximized() ? "还原" : "最大化");
+    }
+    if (closeBtn_) closeBtn_->setIcon(renderVectorIcon(IconId::WinClose, th.inkSecondary, 14));
+}
+
+void MainWindow::applyChromeTheme() {
+    const auto& th = theme_;
+    const QString bg = th.dark ? "#111113" : "#FFFFFF";
+    if (rightTopBar_) {
+        rightTopBar_->setStyleSheet(QString("#codexTopBar { background:%1; border-bottom:1px solid %2; }").arg(bg, th.border.name()));
+    }
+    if (breadcrumbLbl_) {
+        breadcrumbLbl_->setStyleSheet(QString("font-size:13px; font-weight:600; color:%1;").arg(th.inkPrimary.name()));
+    }
+    const QString ghost = QString(
+        "QPushButton { background:transparent; border:none; border-radius:7px; padding:0; }"
+        "QPushButton:hover { background:%1; }"
+    ).arg(th.surfaceHover.name());
+
+    if (expandSidebarBtn_) {
+        expandSidebarBtn_->setIcon(renderVectorIcon(IconId::PanelLeft, th.inkSecondary, 15));
+        expandSidebarBtn_->setStyleSheet(ghost);
+    }
+    if (clearThreadBtn_) {
+        clearThreadBtn_->setIcon(renderVectorIcon(IconId::Trash, th.inkMuted, 13));
+        clearThreadBtn_->setStyleSheet(ghost);
+    }
+    auto styleRightToggle = [&](QPushButton* btn, IconId icon, bool active) {
+        if (!btn) return;
+        btn->setIcon(renderVectorIcon(icon, active ? th.inkPrimary : th.inkSecondary, 14));
+        btn->setStyleSheet(QString(
+            "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:0 10px; font-size:12px; font-weight:%4; }"
+            "QPushButton:hover { background:%5; color:%6; border-color:%7; }"
+        ).arg(active ? th.surfaceHover.name() : QString("transparent"),
+              active ? th.inkPrimary.name() : th.inkSecondary.name(),
+              active ? th.borderHover.name() : th.border.name(),
+              active ? "600" : "500",
+              th.surfaceHover.name(),
+              th.inkPrimary.name(),
+              th.borderHover.name()));
+    };
+    const bool paneOpen = workbench_ && !workbench_->isHidden();
+    styleRightToggle(toggleFilesBtn_, IconId::Folder, paneOpen && workbench_->mode() == WorkbenchPane::Mode::Files);
+    styleRightToggle(toggleCanvasBtn_, IconId::PanelRight, paneOpen && workbench_->mode() == WorkbenchPane::Mode::Canvas);
+    if (winSep_) winSep_->setStyleSheet(QString("background:%1;").arg(th.border.name()));
+    if (minBtn_) minBtn_->setStyleSheet(ghost);
+    if (maxBtn_) maxBtn_->setStyleSheet(ghost);
+    if (closeBtn_) {
+        closeBtn_->setStyleSheet(QString(
+            "QPushButton { background:transparent; border:none; border-radius:7px; padding:0; }"
+            "QPushButton:hover { background:%1; }"
+        ).arg(th.dark ? QString("#3A1F22") : QString("#F3E8E8")));
+    }
+    updateWindowControlIcons();
+}
+
+void MainWindow::setDarkMode(bool dark) {
+    theme_ = dark ? darkTheme() : lightTheme();
+    if (storage_) storage_->setSetting("dark_mode", dark ? "1" : "0");
+    qApp->setStyleSheet(buildAppStyleSheet(theme_));
+    applyWinTitleBarTheme();
+    applyChromeTheme();
+    if (sidebar_) sidebar_->setTheme(theme_);
+    if (threadPane_) threadPane_->setTheme(theme_);
+    if (workbench_) workbench_->setTheme(theme_);
+    if (agentStore_) agentStore_->setTheme(theme_);
+    if (toolLibrary_) toolLibrary_->setTheme(theme_);
+}
+
+void MainWindow::setAgentStoreOpen(bool open) {
+    if (!mainViewStack_ || !agentStore_ || !contentSplitter_) return;
+    if (open) {
+        if (dirty_) saveCurrentWorkflow(true);
+        agentStore_->refreshStore(activeThread_.workflowId);
+        mainViewStack_->setCurrentWidget(agentStore_);
+        if (sidebar_) sidebar_->setActiveNavPage("agents");
+    } else {
+        mainViewStack_->setCurrentWidget(contentSplitter_);
+        if (sidebar_) sidebar_->setActiveNavPage("chat");
+    }
+    updateThreadBreadcrumb();
+    applyChromeTheme();
+}
+
+void MainWindow::setToolLibraryOpen(bool open) {
+    if (!mainViewStack_ || !toolLibrary_ || !contentSplitter_) return;
+    if (open) {
+        if (dirty_) saveCurrentWorkflow(true);
+        toolLibrary_->setWorkspaceRoot(resolveEffectiveWorkspace());
+        toolLibrary_->setGlobalApprovalPolicy(toolApprovalPolicy_);
+        toolLibrary_->refreshLibrary();
+        mainViewStack_->setCurrentWidget(toolLibrary_);
+        if (sidebar_) sidebar_->setActiveNavPage("tools");
+    } else {
+        mainViewStack_->setCurrentWidget(contentSplitter_);
+        if (sidebar_) sidebar_->setActiveNavPage("chat");
+    }
+    updateThreadBreadcrumb();
+    applyChromeTheme();
+}
+
+void MainWindow::reloadDisabledToolsFromLibrary() {
+    disabledTools_.clear();
+    const auto policies = ToolLibrary::loadBuiltInPolicies(storage_.get());
+    for (auto it = policies.begin(); it != policies.end(); ++it) {
+        if (!it.value().enabled || it.value().approvalOverride == "deny") {
+            disabledTools_.insert(it.key());
+        }
+    }
+}
+
+void MainWindow::setCanvasOpen(bool open) {
+    if (!workbench_) return;
+    if (open) {
+        if (mainViewStack_ && mainViewStack_->currentWidget() != contentSplitter_) {
+            mainViewStack_->setCurrentWidget(contentSplitter_);
+            if (sidebar_) sidebar_->setActiveNavPage("chat");
+        }
+        const bool wasHidden = workbench_->isHidden();
+        workbench_->setMode(WorkbenchPane::Mode::Canvas);
+        workbench_->setVisible(true);
+        if (wasHidden && contentSplitter_) {
+            const int totalW = qMax(900, rightArea_->width());
+            const int chatW = qBound(380, static_cast<int>(totalW * 0.42), 540);
+            contentSplitter_->setSizes({chatW, qMax(440, totalW - chatW)});
+        }
+        QTimer::singleShot(16, workbench_->canvas(), &InfiniteCanvasView::fitAll);
+    } else {
+        workbench_->setVisible(false);
+    }
+    applyChromeTheme();
+}
+
+void MainWindow::setFilesOpen(bool open) {
+    if (!workbench_) return;
+    if (open) {
+        if (mainViewStack_ && mainViewStack_->currentWidget() != contentSplitter_) {
+            mainViewStack_->setCurrentWidget(contentSplitter_);
+            if (sidebar_) sidebar_->setActiveNavPage("chat");
+        }
+        const bool wasHidden = workbench_->isHidden();
+        workbench_->fileViewer()->setWorkspaceRoot(resolveEffectiveWorkspace());
+        workbench_->setMode(WorkbenchPane::Mode::Files);
+        workbench_->setVisible(true);
+        if (wasHidden && contentSplitter_) {
+            const int totalW = qMax(900, rightArea_->width());
+            const int chatW = qBound(360, static_cast<int>(totalW * 0.40), 500);
+            contentSplitter_->setSizes({chatW, qMax(480, totalW - chatW)});
+        }
+    } else {
+        workbench_->setVisible(false);
+    }
+    applyChromeTheme();
+}
+
+void MainWindow::openFileInRightPane(const QString& pathOrRel, int lineNumber) {
+    if (!workbench_) return;
+    workbench_->fileViewer()->setWorkspaceRoot(resolveEffectiveWorkspace());
+    if (workbench_->fileViewer()->openFile(pathOrRel, lineNumber)) {
+        setFilesOpen(true);
+    } else {
+        threadPane_->appendSystemNotice("未找到文件", QString("无法在当前工作区定位：%1").arg(pathOrRel));
+    }
+}
+
+void MainWindow::updateThreadBreadcrumb() {
+    if (expandSidebarBtn_) expandSidebarBtn_->setVisible(sidebar_ && sidebar_->isHidden());
+    if (breadcrumbLbl_) {
+        const bool inStore = (mainViewStack_ && mainViewStack_->currentWidget() == agentStore_);
+        const bool inToolLib = (mainViewStack_ && mainViewStack_->currentWidget() == toolLibrary_);
+        if (inStore) {
+            breadcrumbLbl_->setText("智能体库  /  专家商店与个人智能体");
+            breadcrumbLbl_->setToolTip("挑选、管理、新建或召唤专家智能体");
+        } else if (inToolLib) {
+            breadcrumbLbl_->setText("工具库  /  独立按需自查工具管理");
+            breadcrumbLbl_->setToolTip("集中管理内置工具、自定义 CLI/HTTP 工具、MCP 与 Skill（无需装载，智能体运行时自主查询激活）");
+        } else {
+            breadcrumbLbl_->setText(QString("%1  /  %2").arg(activeProject_.name, activeThread_.title));
+            const QString ws = resolveEffectiveWorkspace();
+            const QString branch = DefaultAgentEngine::detectGitBranch(ws);
+            breadcrumbLbl_->setToolTip(branch.isEmpty()
+                                           ? QString("工作目录：%1").arg(ws)
+                                           : QString("工作目录：%1\nGit 分支：%2").arg(ws, branch));
+        }
+    }
+    const bool inSubPage = (mainViewStack_ && mainViewStack_->currentWidget() != contentSplitter_);
+    if (clearThreadBtn_) clearThreadBtn_->setVisible(!inSubPage && threadPane_ && threadPane_->hasMessages());
+}
+
+void MainWindow::inspectNodeById(const QString& nodeId) {
+    setCanvasOpen(true);
+    const WorkflowGraph g = workbench_->canvas()->exportGraph();
+    if (const auto* n = g.findNode(nodeId)) {
+        selectedNodeId_ = n->id;
+        workbench_->inspector()->inspectNode(*n);
+        threadPane_->setSelectedNode(n->id, n->label);
+    }
+}
+
+void MainWindow::runDemoTaskForQa(const QString& taskText) {
+    if (activeThread_.workflowId.isEmpty() && !currentWorkflow_.id.isEmpty()) {
+        activeThread_.workflowId = currentWorkflow_.id;
+        storage_->saveThread(activeThread_);
+        syncSummaries();
+    }
+    setCanvasOpen(true);
+    threadPane_->appendUserMessage(taskText);
+    handleUserTask(taskText, {});
+}
+
+void MainWindow::simulateLiveNodeLogForQa() {
+    setCanvasOpen(true);
+    if (currentWorkflow_.id != "builtin_default_agent") {
+        loadDefaultAgentCanvas();
+    }
+    workbench_->beginExecutionMonitor("默认智能体 · 核心循环");
+
+    defaultAgentBadges_.clear();
+    defaultAgentBadges_["da_ctx"]   = NodeRunBadge{"completed", 2, ""};
+    defaultAgentBadges_["da_brain"] = NodeRunBadge{"completed", 2, ""};
+    defaultAgentBadges_["da_tools"] = NodeRunBadge{"running",   2, "browser_inspect · 渲染自查"};
+    workbench_->canvas()->setRunVisualState(defaultAgentBadges_, "w_da_brain_tools");
+
+    workbench_->setActiveExecutionNode("da_ctx", "上下文装配", "completed", 1);
+    workbench_->appendNodeLog("da_ctx", "上下文装配", "第 1 轮装配完成：消息 6 条 · ~4.2K/56.0K tokens (8%) · 工作图 3 节点 · 项目记忆 2 条");
+    workbench_->setActiveExecutionNode("da_brain", "主模型推理", "completed", 2);
+    workbench_->appendNodeLog("da_brain", "主模型推理", "第 2 轮请求模型：Qwen4-35B-A3B · 上下文 ~6.8K/56.0K (12%)");
+    workbench_->appendNodeLog("da_brain", "主模型推理", "决策派发 2 个工具：apply_patch, browser_inspect（in 6820 / out 412）");
+    workbench_->setActiveExecutionNode("da_tools", "工具执行沙盒", "running", 2, "browser_inspect · 渲染自查");
+    workbench_->appendNodeLog("da_tools", "工具执行沙盒", "▶ 开始调用：apply_patch · src/ui/hud.js");
+    workbench_->appendNodeLog("da_tools", "工具执行沙盒", "✓ apply_patch · src/ui/hud.js（18ms） → Updated 1 file cleanly (0 warnings)");
+    workbench_->appendNodeLog("da_tools", "工具执行沙盒", "▶ 开始调用：browser_inspect · http://localhost:8080/（点击放置防御塔 + 画面验图）");
+    workbench_->appendNodeLog("da_tools", "工具执行沙盒", "热池 CDP 已复连（304ms）· 正在采集 1280×800 Canvas 截图与控制台错误…", true);
+
+    // Also populate a 26-step live execution trace in the thread pane for scrollbar visual QA
+    setCanvasOpen(false);
+    threadPane_->appendUserMessage("设备已经通过 USB 连接，帮我检查并安装驱动，验证 fastboot 状态。");
+    threadPane_->beginLiveRun("默认智能体", "tool_agent");
+    std::vector<StepRecord> qaSteps;
+    for (int i = 1; i <= 26; ++i) {
+        StepRecord s;
+        s.stepIndex = i - 1;
+        s.nodeId = QString("call_%1").arg(i);
+        s.nodeType = NodeType::Tool;
+        s.iteration = i;
+        s.status = (i == 5 || i == 9 || i == 15) ? "failed" : "completed";
+        s.routedPort = (s.status == "failed") ? "失败" : "完成";
+        s.nodeLabel = QString("shell_command · Step #%1 Get-PnpDevice -PresentOnly | Select-String android_winusb").arg(i);
+        qaSteps.push_back(s);
+    }
+    threadPane_->updateLiveRunSteps(qaSteps, "第 27 轮 · 正在执行 shell_command · fastboot devices");
+}
+
+namespace {
+
+bool isInvalidWorkspacePath(const QString& raw) {
+    const QString t = QDir::cleanPath(raw.trimmed());
+    if (t.isEmpty()) return true;
+    // Catch broken drive-parent paths like "E:/.." or relative ".."
+    if (t == ".." || t.endsWith("/..") || t.endsWith("\\..") || t.contains("/../")) return true;
+    const QFileInfo fi(t);
+    return !fi.exists() || !fi.isDir();
+}
+
+QString ensureSafeDefaultWorkspace(const QString& dataDir) {
+    const QString base = dataDir.trimmed().isEmpty()
+                             ? QDir(QCoreApplication::applicationDirPath()).filePath("data")
+                             : dataDir;
+    const QString ws = QDir::cleanPath(QDir(base).filePath("workspaces/default"));
+    QDir().mkpath(ws);
+    return ws;
+}
+
+} // namespace
+
+// ==================== Projects & Threads ====================
+
+void MainWindow::ensureDefaultProjectAndThread() {
+    auto projs = storage_->listProjects();
+    if (projs.empty()) {
+        ProjectRecord p;
+        p.id = "proj_default";
+        p.name = "默认项目";
+        p.workspacePath = ensureSafeDefaultWorkspace(dataDir_);
+        projs.push_back(storage_->saveProject(p));
+    } else {
+        // Auto-heal any corrupted workspace path (e.g. legacy "E:/.." bug!)
+        for (auto& p : projs) {
+            if (isInvalidWorkspacePath(p.workspacePath)) {
+                p.workspacePath = ensureSafeDefaultWorkspace(dataDir_);
+                p = storage_->saveProject(p);
+            }
+        }
+    }
+    auto threads = storage_->listThreads();
+    if (threads.empty()) {
+        ThreadRecord t;
+        t.id = "thr_welcome";
+        t.projectId = projs.front().id;
+        t.title = "新对话";
+        t.workflowId = ""; // Default: pure Codex direct chat! Attach any workflow loop whenever you want!
+        t.runMode = "sandbox";
+        threads.push_back(storage_->saveThread(t));
+    }
+    loadThread(threads.front().id);
+}
+
+void MainWindow::refreshSidebar() {
+    if (!sidebar_) return;
+    sidebar_->setData(storage_->listProjects(), storage_->listThreads(), activeThread_.id);
+    sidebar_->setBridgeStatus(bridge_ && bridge_->isListening(), bridge_ ? bridge_->port() : aiConfig_.bridgePort);
+}
+
+void MainWindow::loadThread(const QString& threadId) {
+    const auto tOpt = storage_->getThread(threadId);
+    if (!tOpt) return;
+    if (dirty_) saveCurrentWorkflow(true);
+
+    activeThread_ = *tOpt;
+    activeProject_ = {};
+    for (const auto& p : storage_->listProjects()) {
+        if (p.id == activeThread_.projectId) { activeProject_ = p; break; }
+    }
+    if (activeProject_.name.isEmpty()) activeProject_.name = "默认项目";
+
+    if (!activeThread_.workflowId.isEmpty() && storage_->getWorkflow(activeThread_.workflowId).has_value()) {
+        loadWorkflow(activeThread_.workflowId);
+    } else {
+        loadDefaultAgentCanvas();
+    }
+
+    threadPane_->loadThreadMessages(storage_->listThreadMessages(activeThread_.id));
+    const QString effWs = resolveEffectiveWorkspace();
+    threadPane_->setTempDirForClipboard(QDir(effWs).filePath(".agentflow_tmp"));
+    if (workbench_ && workbench_->fileViewer()) {
+        workbench_->fileViewer()->setWorkspaceRoot(effWs);
+    }
+    updateThreadBreadcrumb();
+    refreshSidebar();
+    syncSummaries();
+}
+
+void MainWindow::createNewThread(const QString& projectId) {
+    QString pid = projectId.isEmpty() ? activeProject_.id : projectId;
+    if (pid.isEmpty()) {
+        const auto projs = storage_->listProjects();
+        if (!projs.empty()) pid = projs.front().id;
+    }
+    ThreadRecord t;
+    t.id = generateId("thr");
+    t.projectId = pid;
+    t.title = "新对话";
+    t.workflowId = ""; // Pure Codex direct chat by default
+    t.runMode = "sandbox";
+    t = storage_->saveThread(t);
+    loadThread(t.id);
+    threadPane_->focusComposer();
+}
+
+void MainWindow::createThreadForAgent(const QString& workflowId, const QString& title, const QString& runMode, bool openCanvas) {
+    QString pid = activeProject_.id;
+    if (pid.isEmpty()) {
+        const auto projs = storage_->listProjects();
+        if (!projs.empty()) pid = projs.front().id;
+    }
+    ThreadRecord t;
+    t.id = generateId("thr");
+    t.projectId = pid;
+    t.title = title.trimmed().isEmpty() ? QString("新对话") : title.trimmed();
+    t.workflowId = workflowId;
+    t.runMode = runMode.isEmpty() ? QString("sandbox") : runMode;
+    t = storage_->saveThread(t);
+    loadThread(t.id);
+    if (openCanvas) setCanvasOpen(true);
+    threadPane_->focusComposer();
+}
+
+void MainWindow::switchAgentWithContextPrompt(const QString& targetWorkflowId, const QString& targetLabel, bool openCanvasIfCustom) {
+    if (activeThread_.workflowId == targetWorkflowId) {
+        if (targetWorkflowId.isEmpty()) loadDefaultAgentCanvas();
+        else loadWorkflow(targetWorkflowId);
+        return;
+    }
+
+    if (dirty_) saveCurrentWorkflow(true);
+
+    if (threadPane_ && threadPane_->hasMessages()) {
+        AgentContextChoiceDialog dlg(
+            theme_,
+            QString("切换到「%1」").arg(targetLabel),
+            "当前对话已有历史消息。是否开启独立上下文（原对话保留不动），还是沿用当前上下文继续？",
+            targetLabel,
+            false,
+            this
+        );
+        dlg.exec();
+        if (dlg.choice() == AgentContextChoiceDialog::Choice::Cancel) return;
+        if (dlg.choice() == AgentContextChoiceDialog::Choice::NewIndependentThread) {
+            createThreadForAgent(targetWorkflowId, targetLabel,
+                                 targetWorkflowId.isEmpty() ? QString("sandbox") : activeThread_.runMode,
+                                 openCanvasIfCustom && !targetWorkflowId.isEmpty());
+            return;
+        }
+    }
+
+    activeThread_.workflowId = targetWorkflowId;
+    storage_->saveThread(activeThread_);
+    if (targetWorkflowId.isEmpty()) loadDefaultAgentCanvas();
+    else loadWorkflow(targetWorkflowId);
+}
+
+void MainWindow::createNewProject() {
+    const QString chosenDir = QFileDialog::getExistingDirectory(
+        this,
+        "选择项目工作目录（取消则创建无绑定目录的空白项目）",
+        resolveEffectiveWorkspace());
+
+    QString defaultName;
+    if (!chosenDir.isEmpty()) {
+        defaultName = QFileInfo(chosenDir).fileName();
+        if (defaultName.isEmpty()) defaultName = chosenDir;
+    }
+
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, "新建项目", "项目名称：", QLineEdit::Normal, defaultName, &ok);
+    if (!ok || name.trimmed().isEmpty()) return;
+    ProjectRecord p;
+    p.id = generateId("proj");
+    p.name = name.trimmed();
+    p.workspacePath = chosenDir.isEmpty() ? QString() : QDir::cleanPath(chosenDir);
+    p = storage_->saveProject(p);
+    createNewThread(p.id);
+}
+
+void MainWindow::chooseProjectWorkspace(const QString& projectId) {
+    for (auto p : storage_->listProjects()) {
+        if (p.id != projectId) continue;
+        const QString startDir = p.workspacePath.trimmed().isEmpty() ? resolveEffectiveWorkspace() : p.workspacePath;
+        const QString nextDir = QFileDialog::getExistingDirectory(this, QString("设置「%1」的工作目录").arg(p.name), startDir);
+        if (nextDir.isEmpty()) return;
+        p.workspacePath = QDir::cleanPath(nextDir);
+        storage_->saveProject(p);
+        if (p.id == activeProject_.id) {
+            activeProject_.workspacePath = p.workspacePath;
+            const QString effWs = resolveEffectiveWorkspace();
+            threadPane_->setTempDirForClipboard(QDir(effWs).filePath(".agentflow_tmp"));
+            if (workbench_ && workbench_->fileViewer()) {
+                workbench_->fileViewer()->setWorkspaceRoot(effWs);
+            }
+            updateThreadBreadcrumb();
+        }
+        refreshSidebar();
+        syncSummaries();
+        threadPane_->appendSystemNotice(QString("已绑定工作目录：%1").arg(p.workspacePath),
+                                        "默认智能体与基础工具（读写、搜索、补丁、终端）将在该目录运行。");
+        return;
+    }
+}
+
+QString MainWindow::resolveEffectiveWorkspace() const {
+    if (!isInvalidWorkspacePath(activeProject_.workspacePath)) {
+        return QDir::cleanPath(activeProject_.workspacePath);
+    }
+    return ensureSafeDefaultWorkspace(dataDir_);
+}
+
+std::optional<ProviderConfig> MainWindow::resolveEffectiveProvider() const {
+    if (!aiConfig_.providerId.isEmpty()) {
+        if (auto p = storage_->getProvider(aiConfig_.providerId)) return p;
+    }
+    const auto all = storage_->listProviders();
+    for (const auto& p : all) {
+        if (p.isDefault) return p;
+    }
+    if (!all.empty()) return all.front();
+    return std::nullopt;
+}
+
+void MainWindow::saveDefaultAgentSettings() {
+    storage_->setSetting("default_agent_approval", toolApprovalPolicy_);
+    storage_->setSetting("default_agent_context_window", QString::number(contextWindowTokens_));
+    storage_->setSetting("default_agent_max_rounds", QString::number(maxToolRounds_));
+    storage_->setSetting("default_agent_supervisor", enableSupervisor_ ? "1" : "0");
+    QStringList dis(disabledTools_.begin(), disabledTools_.end());
+    dis.sort();
+    storage_->setSetting("default_agent_disabled_tools", dis.join(','));
+}
+
+void MainWindow::showToolsStatusCard() {
+    const QString ws = resolveEffectiveWorkspace();
+    const QString branch = DefaultAgentEngine::detectGitBranch(ws);
+    const QString policyName = (toolApprovalPolicy_ == "ask")
+                                   ? "严格审批（修改与命令前确认）"
+                                   : (toolApprovalPolicy_ == "readonly" ? "只读探索（禁止写入）"
+                                                                        : "自动放行（工作区内读写 + 高风险审批）");
+    const auto sum = ToolLibrary::summarize(storage_.get(), ws, dataDir_);
+    const auto items = ToolLibrary::listAllItems(storage_.get(), ws, dataDir_);
+
+    QStringList lines;
+    lines << QString("工作目录：%1%2").arg(ws, branch.isEmpty() ? QString() : QString("  (git: %1)").arg(branch));
+    lines << QString("全局权限：%1").arg(policyName);
+    lines << QString("独立工具库：已启用 %1 项可执行工具（按需自查 %2 · 常驻直连 %3）· 自定义 %4 · MCP %5 · Skill %6")
+                 .arg(sum.enabledExecutable).arg(sum.onDemandExecutable).arg(sum.alwaysLoadedExecutable)
+                 .arg(sum.totalCustom).arg(sum.totalMcp).arg(sum.totalSkills);
+    lines << "供给机制：无需手动装载到单个智能体，智能体运行时调用 `search_tools` 按需查询并自动激活。";
+    lines << QString("上下文预算：%1 tokens（内置 Self-Context 可逆折叠 + REMORY 风格残差补漏 + 隔离子智能体）").arg(contextWindowTokens_);
+    const QString instr = DefaultAgentEngine::discoverProjectInstructions(ws);
+    lines << QString("项目规则：%1").arg(instr.isEmpty() ? "未检测到 AGENTS.md" : "已自动加载工作区 AGENTS.md");
+    lines << "";
+    lines << "工具库清单（点击左侧「工具库」可开关、切换按需/常驻或新建自定义工具）：";
+    for (const auto& it : items) {
+        if (!it.schema.has_value()) continue;
+        const QString modeTag = it.alwaysLoaded ? "常驻" : "按需";
+        const QString srcTag = it.customRecord.has_value() ? " · 自定义" : "";
+        lines << QString("%1 %2 [%3%4] — %5（%6）")
+                     .arg(it.enabled && it.approvalOverride != "deny" ? "✓" : "○",
+                          it.name, modeTag, srcTag, it.titleZh, it.description);
+    }
+    lines << "";
+    lines << "快捷指令：`/context` 查看工作图与残差记忆 · `/compact` 手动执行两阶段残差压缩 · `/forget` 清空本项目经验记忆";
+    threadPane_->appendAssistantMessage(lines.join('\n'), "独立工具库 · 智能体按需自查总览");
+}
+
+void MainWindow::showContextStatusCard() {
+    const auto history = storage_->listThreadMessages(activeThread_.id);
+    const QString report = DefaultAgentEngine::buildThreadContextReport(
+        storage_.get(), activeProject_.id, activeThread_.id, history, contextWindowTokens_);
+    threadPane_->appendAssistantMessage(report, "通用上下文自管理引擎 · 状态总览");
+}
+
+void MainWindow::runManualContextCompaction() {
+    const auto provOpt = resolveEffectiveProvider();
+    if (!provOpt.has_value()) {
+        threadPane_->appendAssistantMessage("尚未配置大模型 API，无法执行两阶段残差压缩。", "提示");
+        return;
+    }
+    DefaultAgentTurnConfig cfg;
+    cfg.provider = *provOpt;
+    cfg.modelOverride = aiConfig_.modelOverride;
+    cfg.workspacePath = resolveEffectiveWorkspace();
+    cfg.projectId = activeProject_.id;
+    cfg.threadId = activeThread_.id;
+    cfg.contextWindowTokens = contextWindowTokens_;
+
+    const auto history = storage_->listThreadMessages(activeThread_.id);
+    threadPane_->setArchitectBusy(true, "正在执行两阶段残差压缩（阶段 1 摘要 + 阶段 2 REMORY 残差补漏）…");
+    defaultAgent_->runManualCompaction(cfg, history, [this](ManualCompactionResult res) {
+        threadPane_->setArchitectBusy(false);
+        if (!res.ok) {
+            threadPane_->appendAssistantMessage(res.error, "残差压缩 · 提示");
+            return;
+        }
+        QStringList lines;
+        lines << QString("已完成第 1..%1 轮的两阶段残差压缩（原始记录 100% 保留于 SQLite，随时可 `unfold_turn` 无损还原）。").arg(res.compactedThroughTurn);
+        lines << QString("上下文估算：~%1 → ~%2 tokens").arg(res.tokensBefore).arg(res.tokensAfter);
+        if (!res.summary.isEmpty()) {
+            lines << "" << "【阶段 1 · 骨架摘要】" << res.summary;
+        }
+        if (!res.residualDiff.isEmpty()) {
+            lines << "" << "【阶段 2 · REMORY 风格残差补漏（Full − Summary）】" << res.residualDiff;
+        }
+        threadPane_->appendAssistantMessage(lines.join('\n'), "残差压缩完成");
+    });
+}
+
+void MainWindow::clearActiveProjectMemories() {
+    if (activeProject_.id.isEmpty()) return;
+    storage_->clearProjectMemories(activeProject_.id);
+    threadPane_->appendSystemNotice("已清空当前项目的跨会话经验记忆",
+                                    QString("项目：%1（对话历史与工作图未受影响）").arg(activeProject_.name));
+}
+
+// ==================== Workflows ====================
+
+void MainWindow::loadWorkflow(const QString& workflowId) {
+    const auto wfOpt = storage_->getWorkflow(workflowId);
+    if (!wfOpt) return;
+    currentWorkflow_ = *wfOpt;
+    undoStack_.clear();
+    redoStack_.clear();
+    selectedNodeId_.clear();
+    workbench_->canvas()->loadGraph(currentWorkflow_.graph);
+    workbench_->inspector()->clearSelection();
+    workbench_->clearExecutionMonitor();
+    workbench_->setActiveWorkflowName(currentWorkflow_.name);
+    threadPane_->setSelectedNode({}, {});
+
+    activeSteps_.clear();
+    activeRunId_.clear();
+    const auto runs = storage_->listRuns(currentWorkflow_.id, 1);
+    if (!runs.empty()) {
+        if (const auto last = storage_->getRun(runs.front().id)) {
+            activeRunId_ = last->id;
+            activeSteps_ = last->steps;
+            workbench_->inspector()->setRunSteps(activeSteps_);
+        }
+    } else {
+        workbench_->inspector()->setRunSteps({});
+    }
+    dirty_ = false;
+    syncSummaries();
+}
+
+void MainWindow::loadDefaultAgentCanvas() {
+    currentWorkflow_ = defaultAgentLoopBlueprint();
+    undoStack_.clear();
+    redoStack_.clear();
+    selectedNodeId_.clear();
+    defaultAgentBadges_.clear();
+    workbench_->canvas()->loadGraph(currentWorkflow_.graph);
+    workbench_->canvas()->clearRunVisualState();
+    workbench_->inspector()->clearSelection();
+    workbench_->clearExecutionMonitor();
+    workbench_->setActiveWorkflowName(currentWorkflow_.name);
+    workbench_->inspector()->setRunSteps(activeSteps_);
+    threadPane_->setSelectedNode({}, {});
+    dirty_ = false;
+    syncSummaries();
+}
+
+void MainWindow::saveCurrentWorkflow(bool) {
+    if (currentWorkflow_.id.isEmpty()) return;
+    if (currentWorkflow_.id == "builtin_default_agent") {
+        // Fork built-in Default Agent visualization into a user-owned editable custom workflow on save!
+        currentWorkflow_.id = generateId("wf");
+        currentWorkflow_.name = uniqueAgentName("自定义默认智能体");
+    }
+    if (currentWorkflow_.name.trimmed().isEmpty()) currentWorkflow_.name = "未命名智能体";
+    currentWorkflow_.graph = workbench_->canvas()->exportGraph();
+    currentWorkflow_ = storage_->saveWorkflow(currentWorkflow_);
+    dirty_ = false;
+    workbench_->setActiveWorkflowName(currentWorkflow_.name);
+    syncSummaries();
+}
+
+QString MainWindow::uniqueAgentName(const QString& baseName) const {
+    const QString trimmed = baseName.trimmed().isEmpty() ? QString("未命名智能体") : baseName.trimmed();
+    QSet<QString> existing;
+    for (const auto& wf : storage_->listWorkflows()) {
+        existing.insert(wf.name.trimmed());
+    }
+    if (!existing.contains(trimmed)) return trimmed;
+    for (int idx = 2; idx < 9999; ++idx) {
+        const QString candidate = QString("%1 %2").arg(trimmed).arg(idx);
+        if (!existing.contains(candidate)) return candidate;
+    }
+    return trimmed + " 副本";
+}
+
+void MainWindow::populateNewAgentSubmenu(CleanMenu* sub, bool bindToActiveThread, bool openCanvas) {
+    if (!sub) return;
+    sub->setMinCardWidth(226);
+
+    const auto templates = starterTemplates();
+    std::optional<WorkflowRecord> blankTpl;
+    std::vector<WorkflowRecord> presetTpls;
+    for (const auto& t : templates) {
+        if (t.id == "tpl_blank") {
+            blankTpl = t;
+        } else {
+            presetTpls.push_back(t);
+        }
+    }
+
+    auto createFromTemplate = [this, bindToActiveThread, openCanvas](const WorkflowRecord& tpl, const QString& baseName) {
+        if (dirty_) saveCurrentWorkflow(true);
+        const QString suggestedName = uniqueAgentName(baseName);
+        QString finalName = suggestedName;
+        bool openNewThread = false;
+
+        if (threadPane_ && threadPane_->hasMessages()) {
+            AgentContextChoiceDialog dlg(
+                theme_,
+                "新建智能体",
+                "当前对话已有历史消息。建议为新智能体开启独立上下文，避免与当前项目记录混在一起。",
+                suggestedName,
+                true,
+                this
+            );
+            dlg.exec();
+            if (dlg.choice() == AgentContextChoiceDialog::Choice::Cancel) return;
+            finalName = uniqueAgentName(dlg.agentName());
+            openNewThread = (dlg.choice() == AgentContextChoiceDialog::Choice::NewIndependentThread);
+        }
+
+        WorkflowRecord copy = tpl;
+        copy.id = generateId("wf");
+        copy.name = finalName;
+        const auto saved = storage_->saveWorkflow(copy);
+
+        if (openNewThread) {
+            createThreadForAgent(saved.id, saved.name, "sandbox", true);
+            return;
+        }
+
+        if (bindToActiveThread || !threadPane_->hasMessages()) {
+            activeThread_.workflowId = saved.id;
+            if (!threadPane_->hasMessages() && activeThread_.title == "新对话") {
+                activeThread_.title = saved.name;
+            }
+            storage_->saveThread(activeThread_);
+            updateThreadBreadcrumb();
+            refreshSidebar();
+        }
+        loadWorkflow(saved.id);
+        if (openCanvas) setCanvasOpen(true);
+    };
+
+    // 1. Blank Agent first — unambiguous fresh start
+    if (blankTpl.has_value()) {
+        QAction* blankAct = sub->addAction(renderVectorIcon(IconId::Plus, theme_.inkSecondary, 14), "空白智能体");
+        CleanMenu::setShortcutHint(blankAct, "空白");
+        connect(blankAct, &QAction::triggered, this, [createFromTemplate, tpl = *blankTpl]() {
+            createFromTemplate(tpl, "未命名智能体");
+        });
+    }
+
+    // 2. Preset Templates section — clearly distinguished from existing saved agents
+    if (!presetTpls.empty()) {
+        sub->addSeparator();
+        sub->addSectionTitle("从预设模板创建");
+        for (const auto& t : presetTpls) {
+            QString menuLabel = t.name;
+            if (t.id == "tpl_triangular_critic") menuLabel = "三角裁决模板";
+            else if (t.id == "tpl_loop_pipeline") menuLabel = "循环审批模板";
+            else if (!menuLabel.endsWith("模板")) menuLabel += "模板";
+
+            QAction* act = sub->addAction(renderVectorIcon(IconId::Layers, theme_.inkSecondary, 14), menuLabel);
+            CleanMenu::setShortcutHint(act, QString("%1 节点").arg(t.graph.nodes.size()));
+            connect(act, &QAction::triggered, this, [createFromTemplate, tpl = t]() {
+                createFromTemplate(tpl, tpl.name);
+            });
+        }
+    }
+}
+
+// ==================== Menus ====================
+
+void MainWindow::showComposerPlusMenu(QWidget* anchor) {
+    CleanMenu menu(theme_, this);
+    menu.setMinCardWidth(236);
+    menu.addSectionTitle("添加上下文");
+
+    const QString ws = resolveEffectiveWorkspace();
+    const QString openFile = (workbench_ && workbench_->fileViewer()) ? workbench_->fileViewer()->currentFilePath() : QString();
+
+    // 1. 文件 (local files / images / open right-pane file / clipboard screenshot)
+    auto* fileSub = menu.addCleanMenu("文件", renderVectorIcon(IconId::Paperclip, theme_.inkSecondary, 14));
+    fileSub->setMinCardWidth(236);
+    QAction* pickFilesAct = fileSub->addAction(renderVectorIcon(IconId::Paperclip, theme_.inkSecondary, 14), "选择本地文件或图片…");
+    connect(pickFilesAct, &QAction::triggered, this, [this, ws]() {
+        const QStringList files = QFileDialog::getOpenFileNames(this, "选择要附加的文件或图片", ws);
+        for (const QString& fp : files) {
+            const QString clean = QDir::cleanPath(fp);
+            threadPane_->attachContextItem(ComposerContextItem{"file", QFileInfo(clean).fileName(), clean, "本地文件"});
+        }
+    });
+    if (!openFile.isEmpty() && QFileInfo::exists(openFile)) {
+        QAction* curFileAct = fileSub->addAction(renderVectorIcon(IconId::FileCheck, theme_.inkPrimary, 14),
+                                                 QString("引用右侧当前文件"));
+        CleanMenu::setShortcutHint(curFileAct, QFileInfo(openFile).fileName().left(14));
+        connect(curFileAct, &QAction::triggered, this, [this, openFile]() {
+            threadPane_->attachContextItem(ComposerContextItem{"file", QFileInfo(openFile).fileName(), openFile, "右侧当前打开"});
+        });
+    }
+    QAction* pasteImgAct = fileSub->addAction(renderVectorIcon(IconId::Eye, theme_.inkSecondary, 14), "粘贴剪贴板截图");
+    CleanMenu::setShortcutHint(pasteImgAct, "Ctrl+V");
+    connect(pasteImgAct, &QAction::triggered, this, [this]() {
+        if (!threadPane_->pasteClipboardImageToContext()) {
+            threadPane_->appendSystemNotice("剪贴板暂无图片", "请先截图后再粘贴，或直接按 Ctrl+V 贴入输入框。");
+        }
+    });
+
+    // 2. 文件夹 (attach directory tree context)
+    QAction* folderAct = menu.addAction(renderVectorIcon(IconId::Folder, theme_.inkSecondary, 14), "文件夹");
+    connect(folderAct, &QAction::triggered, this, [this, ws]() {
+        const QString dirPath = QFileDialog::getExistingDirectory(this, "选择要加入上下文的文件夹", ws);
+        if (dirPath.isEmpty()) return;
+        const QString clean = QDir::cleanPath(dirPath);
+        QString label = QDir(ws).relativeFilePath(clean);
+        if (label.startsWith("..") || label == ".") label = QFileInfo(clean).fileName();
+        threadPane_->attachContextItem(ComposerContextItem{"folder", label + "/", clean, "目录上下文"});
+    });
+
+    // 3. @ 提及 (searchable picker + active open file + canvas nodes)
+    auto* mentionSub = menu.addCleanMenu("提及", renderVectorIcon(IconId::AtSign, theme_.inkSecondary, 14));
+    mentionSub->setMinCardWidth(240);
+    QAction* searchMentionAct = mentionSub->addAction(renderVectorIcon(IconId::AtSign, theme_.inkPrimary, 14), "搜索文件、文件夹或节点…");
+    connect(searchMentionAct, &QAction::triggered, this, [this, ws, openFile]() {
+        MentionPickerDialog dlg(theme_, ws, openFile, workbench_->canvas()->exportGraph(), this);
+        if (dlg.exec() == QDialog::Accepted && dlg.pickedItem().has_value()) {
+            threadPane_->attachContextItem(*dlg.pickedItem());
+        }
+    });
+    const WorkflowGraph curG = workbench_->canvas()->exportGraph();
+    if (!curG.nodes.empty()) {
+        mentionSub->addSeparator();
+        mentionSub->addSectionTitle("当前画布节点");
+        for (const auto& n : curG.nodes) {
+            QAction* na = mentionSub->addAction(renderVectorIcon(nodeTypeIconId(n.type), theme_.inkSecondary, 13), n.label);
+            CleanMenu::setShortcutHint(na, n.description.left(8));
+            connect(na, &QAction::triggered, this, [this, nid = n.id, nlbl = n.label]() {
+                threadPane_->attachContextItem(ComposerContextItem{"node", nlbl, nid, "画布节点"});
+            });
+        }
+    }
+
+    // 4. Skill 技能 (discover real SKILL.md files + import external SKILL.md)
+    const auto skills = discoverAvailableSkills(ws, dataDir_);
+    auto* skillSub = menu.addCleanMenu("Skill 技能", renderVectorIcon(IconId::Zap, theme_.inkSecondary, 14));
+    skillSub->setMinCardWidth(262);
+    if (!skills.empty()) {
+        CleanMenu::setShortcutHint(skillSub->menuAction(), QString("%1 个").arg(skills.size()));
+        skillSub->addSectionTitle("挂载技能（注入 SKILL.md 指令）");
+        for (const auto& sk : skills) {
+            QAction* sa = skillSub->addAction(renderVectorIcon(IconId::Zap, theme_.inkSecondary, 13), sk.name);
+            sa->setCheckable(true);
+            sa->setChecked(threadPane_->hasContextItem("skill", sk.filePath));
+            CleanMenu::setShortcutHint(sa, sk.source);
+            connect(sa, &QAction::triggered, this, [this, sk](bool checked) {
+                if (checked) {
+                    threadPane_->attachContextItem(ComposerContextItem{"skill", sk.name, sk.filePath, sk.description});
+                } else {
+                    threadPane_->removeContextItem("skill", sk.filePath);
+                }
+            });
+        }
+        skillSub->addSeparator();
+    }
+    QAction* importSkillAct = skillSub->addAction(renderVectorIcon(IconId::Plus, theme_.inkSecondary, 13), "导入外部 SKILL.md…");
+    connect(importSkillAct, &QAction::triggered, this, [this, ws]() {
+        const QString fp = QFileDialog::getOpenFileName(this, "选择 Skill Markdown 文件", ws, "Markdown (*.md);;All (*.*)");
+        if (fp.isEmpty()) return;
+        const QString clean = QDir::cleanPath(fp);
+        const QFileInfo fi(clean);
+        const QString skName = (fi.fileName().compare("SKILL.md", Qt::CaseInsensitive) == 0) ? fi.dir().dirName() : fi.completeBaseName();
+        threadPane_->attachContextItem(ComposerContextItem{"skill", skName, clean, "外部导入 Skill"});
+    });
+
+    // 5. 独立工具库 (no per-chat mounting — agents query & activate on demand; open Tool Library to manage!)
+    const auto tlSummary = ToolLibrary::summarize(storage_.get(), ws, dataDir_);
+    QAction* openToolLibAct = menu.addAction(renderVectorIcon(IconId::Wrench, theme_.inkSecondary, 14), "工具库（按需自查 · 管理）…");
+    CleanMenu::setShortcutHint(openToolLibAct, QString("%1 项").arg(tlSummary.enabledExecutable));
+    connect(openToolLibAct, &QAction::triggered, this, &MainWindow::openToolLibrary);
+
+    // 6. 浏览器与连接 (live browser URL, web URL, MCP servers, local bridge)
+    const auto mcpServers = loadMcpServers(storage_.get());
+    int enabledMcp = 0;
+    for (const auto& s : mcpServers) if (s.enabled) ++enabledMcp;
+    auto* connSub = menu.addCleanMenu("浏览器与连接", renderVectorIcon(IconId::Globe, theme_.inkSecondary, 14));
+    if (enabledMcp > 0) CleanMenu::setShortcutHint(connSub->menuAction(), QString("MCP %1").arg(enabledMcp));
+    connSub->setMinCardWidth(254);
+
+    QAction* brCtxAct = connSub->addAction(renderVectorIcon(IconId::Globe, theme_.inkPrimary, 14), "附加浏览器页面上下文…");
+    CleanMenu::setShortcutHint(brCtxAct, "browser");
+    connect(brCtxAct, &QAction::triggered, this, [this]() {
+        bool ok = false;
+        const QString url = QInputDialog::getText(this, "附加实时浏览器页面",
+                                                  "输入要让智能体实机检查/截图的网页地址：",
+                                                  QLineEdit::Normal, "http://localhost:8080/", &ok).trimmed();
+        if (!ok || url.isEmpty()) return;
+        const QUrl u(url);
+        const QString lbl = u.host().isEmpty() ? url.left(24) : (u.port() > 0 ? QString("%1:%2").arg(u.host()).arg(u.port()) : u.host());
+        threadPane_->attachContextItem(ComposerContextItem{"browser", lbl, url, "实时浏览器上下文"});
+    });
+
+    QAction* urlCtxAct = connSub->addAction(renderVectorIcon(IconId::Paperclip, theme_.inkSecondary, 14), "附加网页链接 (URL)…");
+    CleanMenu::setShortcutHint(urlCtxAct, "fetch");
+    connect(urlCtxAct, &QAction::triggered, this, [this]() {
+        bool ok = false;
+        const QString url = QInputDialog::getText(this, "附加网页链接",
+                                                  "输入 http:// 或 https:// 文档/网页地址：",
+                                                  QLineEdit::Normal, "https://", &ok).trimmed();
+        if (!ok || url.size() <= 8) return;
+        const QUrl u(url);
+        const QString lbl = u.host().isEmpty() ? url.left(24) : u.host();
+        threadPane_->attachContextItem(ComposerContextItem{"url", lbl, url, "网页链接"});
+    });
+
+    connSub->addSeparator();
+    connSub->addSectionTitle("MCP 与外部桥接");
+    for (const auto& s : mcpServers) {
+        QAction* ma = connSub->addAction(renderVectorIcon(IconId::Plug, theme_.inkSecondary, 13), s.name);
+        ma->setCheckable(true);
+        ma->setChecked(s.enabled);
+        CleanMenu::setShortcutHint(ma, s.transport);
+        connect(ma, &QAction::triggered, this, [this, sid = s.id](bool checked) {
+            auto list = loadMcpServers(storage_.get());
+            for (auto& item : list) {
+                if (item.id == sid) { item.enabled = checked; break; }
+            }
+            saveMcpServers(storage_.get(), list);
+        });
+    }
+    QAction* mcpMgrAct = connSub->addAction(renderVectorIcon(IconId::Plug, theme_.inkPrimary, 13), "管理 MCP 服务器连接…");
+    connect(mcpMgrAct, &QAction::triggered, this, [this]() {
+        McpManagerDialog dlg(theme_, storage_.get(), this);
+        dlg.exec();
+    });
+    QAction* bridgeAct = connSub->addAction(renderVectorIcon(IconId::Sliders, theme_.inkSecondary, 13), "本地 API / 外部 CLI 桥接…");
+    CleanMenu::setShortcutHint(bridgeAct, QString(":%1").arg(aiConfig_.bridgePort));
+    connect(bridgeAct, &QAction::triggered, this, &MainWindow::openAiEngineDialog);
+
+    // 7. 操作 (clean slash actions: context management + workflow AI architect)
+    auto* opsSub = menu.addCleanMenu("操作", renderVectorIcon(IconId::SlashSquare, theme_.inkSecondary, 14));
+    opsSub->setMinCardWidth(248);
+    opsSub->addSectionTitle("上下文与记忆");
+    QAction* ctxAct = opsSub->addAction(renderVectorIcon(IconId::Cpu, theme_.inkSecondary, 13), "查看上下文与记忆状态");
+    CleanMenu::setShortcutHint(ctxAct, "/context");
+    connect(ctxAct, &QAction::triggered, this, &MainWindow::showContextStatusCard);
+    QAction* cmpAct = opsSub->addAction(renderVectorIcon(IconId::Layers, theme_.inkSecondary, 13), "两阶段残差压缩");
+    CleanMenu::setShortcutHint(cmpAct, "/compact");
+    connect(cmpAct, &QAction::triggered, this, &MainWindow::runManualContextCompaction);
+    QAction* fgtAct = opsSub->addAction(renderVectorIcon(IconId::Trash, theme_.inkSecondary, 13), "清空本项目经验记忆");
+    CleanMenu::setShortcutHint(fgtAct, "/forget");
+    connect(fgtAct, &QAction::triggered, this, &MainWindow::clearActiveProjectMemories);
+
+    opsSub->addSeparator();
+    opsSub->addSectionTitle("AI 编排画布");
+    QAction* audAct = opsSub->addAction(renderVectorIcon(IconId::Shield, theme_.inkSecondary, 13), "静态体检当前流程与防火墙");
+    CleanMenu::setShortcutHint(audAct, "/audit");
+    connect(audAct, &QAction::triggered, this, [this]() {
+        setCanvasOpen(true);
+        const WorkflowGraph g = workbench_->canvas()->exportGraph();
+        threadPane_->appendStaticAudit(AiArchitect::runStaticAudit(g), AiArchitect::buildStaticAutoFixPatch(g));
+    });
+    QAction* polAct = opsSub->addAction(renderVectorIcon(IconId::Sparkles, theme_.inkSecondary, 13), "多轮深度打磨提示词");
+    CleanMenu::setShortcutHint(polAct, "/polish");
+    connect(polAct, &QAction::triggered, this, [this]() {
+        setCanvasOpen(true);
+        threadPane_->appendUserMessage("/polish 自动多轮扫描并把当前智能体提示词磨到完美");
+        std::optional<RunRecord> latest = getLatestWorkflowRun();
+        architect_->runQuality(workbench_->canvas()->exportGraph(), "", latest, true, aiConfig_);
+    });
+    QAction* loopAct = opsSub->addAction(renderVectorIcon(IconId::Plus, theme_.inkSecondary, 13), "一句话创建/重构流程");
+    CleanMenu::setShortcutHint(loopAct, "/loop");
+    connect(loopAct, &QAction::triggered, this, [this]() { threadPane_->setComposerDraftText("/loop "); });
+    QAction* layAct = opsSub->addAction(renderVectorIcon(IconId::Layers, theme_.inkSecondary, 13), "自动排版画布");
+    connect(layAct, &QAction::triggered, this, [this]() {
+        setCanvasOpen(true);
+        pushUndoSnapshot();
+        WorkflowGraph g = workbench_->canvas()->exportGraph();
+        AiArchitect::autoLayoutGraph(g);
+        workbench_->canvas()->loadGraph(g);
+        dirty_ = true;
+        threadPane_->appendSystemNotice("已完成画布自动排版", "支持 Ctrl+Z 撤销。", true);
+    });
+
+    menu.execAlignedAbove(anchor, false, 6);
+}
+
+void MainWindow::showComposerLoopMenu(QWidget* anchor) {
+    CleanMenu menu(theme_, this);
+    menu.setMinCardWidth(252);
+
+    // 1. Default Codex Agent (with 9 built-in foundational tools)
+    QAction* directAct = menu.addAction(renderVectorIcon(IconId::MessageSquare, theme_.inkSecondary, 14), "默认智能体");
+    directAct->setCheckable(true);
+    directAct->setChecked(activeThread_.workflowId.isEmpty());
+    const auto tlSum = ToolLibrary::summarize(storage_.get(), resolveEffectiveWorkspace(), dataDir_);
+    CleanMenu::setShortcutHint(directAct, QString("工具库 %1 项").arg(tlSum.enabledExecutable));
+    connect(directAct, &QAction::triggered, this, [this]() {
+        switchAgentWithContextPrompt({}, "默认智能体", false);
+    });
+
+    // 2. Custom Multi-Agent Workflows
+    const auto wfs = storage_->listWorkflows();
+    if (!wfs.empty()) {
+        menu.addSeparator();
+        menu.addSectionTitle("我的智能体");
+        for (const auto& wf : wfs) {
+            QAction* act = menu.addAction(renderVectorIcon(IconId::Layers, theme_.inkSecondary, 14), wf.name);
+            act->setCheckable(true);
+            act->setChecked(activeThread_.workflowId == wf.id);
+            CleanMenu::setShortcutHint(act, QString("%1 节点").arg(wf.graph.nodes.size()));
+            connect(act, &QAction::triggered, this, [this, id = wf.id, name = wf.name]() {
+                switchAgentWithContextPrompt(id, name, true);
+            });
+        }
+    }
+
+    // 3. Actions
+    menu.addSeparator();
+    auto* newSub = menu.addCleanMenu("新建智能体", renderVectorIcon(IconId::Plus, theme_.inkSecondary, 14));
+    populateNewAgentSubmenu(newSub, true, true);
+
+    QAction* libAct = menu.addAction(renderVectorIcon(IconId::Layers, theme_.inkSecondary, 14), "管理智能体库…");
+    connect(libAct, &QAction::triggered, this, &MainWindow::openAgentLibrary);
+
+    QAction* openCanvasAct = menu.addAction(renderVectorIcon(IconId::PanelRight, theme_.inkSecondary, 14),
+                                            workbench_->isHidden() ? "打开智能体画布" : "收起智能体画布");
+    connect(openCanvasAct, &QAction::triggered, this, [this]() { setCanvasOpen(workbench_->isHidden()); });
+
+    menu.execAlignedAbove(anchor, false, 6);
+}
+
+void MainWindow::showWorkflowManageMenu(QWidget* anchor) {
+    CleanMenu menu(theme_, this);
+    menu.setMinCardWidth(240);
+
+    menu.addSectionTitle("内置与自定义智能体");
+    QAction* defCanvasAct = menu.addAction(renderVectorIcon(IconId::MessageSquare, theme_.inkSecondary, 14), "默认智能体 · 核心循环");
+    defCanvasAct->setCheckable(true);
+    defCanvasAct->setChecked(currentWorkflow_.id == "builtin_default_agent");
+    CleanMenu::setShortcutHint(defCanvasAct, "7 节点");
+    connect(defCanvasAct, &QAction::triggered, this, [this]() {
+        if (dirty_) saveCurrentWorkflow(true);
+        activeThread_.workflowId.clear();
+        storage_->saveThread(activeThread_);
+        loadDefaultAgentCanvas();
+    });
+    menu.addSeparator();
+    for (const auto& wf : storage_->listWorkflows()) {
+        QAction* act = menu.addAction(renderVectorIcon(IconId::Layers, theme_.inkSecondary, 14), wf.name);
+        act->setCheckable(true);
+        act->setChecked(wf.id == currentWorkflow_.id);
+        CleanMenu::setShortcutHint(act, QString("%1 节点").arg(wf.graph.nodes.size()));
+        connect(act, &QAction::triggered, this, [this, id = wf.id]() {
+            if (id != currentWorkflow_.id) {
+                if (dirty_) saveCurrentWorkflow(true);
+                loadWorkflow(id);
+            }
+            if (!activeThread_.workflowId.isEmpty()) {
+                activeThread_.workflowId = id;
+                storage_->saveThread(activeThread_);
+            }
+            syncSummaries();
+        });
+    }
+
+    menu.addSeparator();
+    auto* tplSub = menu.addCleanMenu("新建智能体", renderVectorIcon(IconId::Plus, theme_.inkSecondary, 14));
+    populateNewAgentSubmenu(tplSub, true, true);
+    QAction* impAct = menu.addAction(renderVectorIcon(IconId::Folder, theme_.inkSecondary, 14), "导入智能体 JSON…");
+    connect(impAct, &QAction::triggered, this, [this]() {
+        const QString fp = QFileDialog::getOpenFileName(this, "导入智能体 JSON", dataDir_, "JSON (*.json)");
+        if (fp.isEmpty()) return;
+        QFile f(fp);
+        if (!f.open(QIODevice::ReadOnly)) return;
+        const QJsonObject obj = QJsonDocument::fromJson(f.readAll()).object();
+        const QJsonObject gObj = obj.contains("graph") ? obj.value("graph").toObject() : obj;
+        WorkflowRecord rec;
+        rec.id = generateId("wf");
+        rec.name = uniqueAgentName(obj.value("name").toString(QFileInfo(fp).baseName()));
+        rec.description = obj.value("description").toString();
+        rec.graph = WorkflowGraph::fromJson(gObj);
+        const auto saved = storage_->saveWorkflow(rec);
+        loadWorkflow(saved.id);
+    });
+
+    menu.addSeparator();
+    QAction* renAct = menu.addAction(renderVectorIcon(IconId::Sliders, theme_.inkSecondary, 14), "重命名当前智能体…");
+    connect(renAct, &QAction::triggered, this, [this]() {
+        bool ok = false;
+        const QString next = QInputDialog::getText(this, "重命名", "新名称：", QLineEdit::Normal, currentWorkflow_.name, &ok);
+        if (ok && !next.trimmed().isEmpty()) {
+            currentWorkflow_.name = next.trimmed();
+            saveCurrentWorkflow(true);
+        }
+    });
+    QAction* saveAct = menu.addAction(renderVectorIcon(IconId::Save, theme_.inkSecondary, 14), "保存智能体");
+    CleanMenu::setShortcutHint(saveAct, "Ctrl+S");
+    connect(saveAct, &QAction::triggered, this, [this]() { saveCurrentWorkflow(false); });
+
+    menu.execAlignedBelow(anchor, false, 4);
+}
+
+void MainWindow::showRunModeMenu(QWidget* anchor) {
+    CleanMenu menu(theme_, this);
+    menu.setMinCardWidth(264);
+
+    // Unified Codex Harness Execution Environment for BOTH Default Agent & Custom Workflows!
+    const QString curMode = activeThread_.runMode.trimmed().toLower();
+    const bool isLocal = (curMode == "local" || curMode == "live");
+    const bool isDryRun = (!activeThread_.workflowId.isEmpty() && curMode == "dry_run");
+    const bool isSandbox = (!isLocal && !isDryRun);
+
+    menu.addSectionTitle("执行环境");
+    QAction* sbAct = menu.addAction(renderVectorIcon(IconId::Shield, theme_.inkSecondary, 14), "沙盒环境");
+    sbAct->setCheckable(true);
+    sbAct->setChecked(isSandbox);
+    CleanMenu::setShortcutHint(sbAct, "工作区隔离");
+    connect(sbAct, &QAction::triggered, this, [this]() {
+        activeThread_.runMode = "sandbox";
+        storage_->saveThread(activeThread_);
+        syncSummaries();
+    });
+
+    QAction* locAct = menu.addAction(renderVectorIcon(IconId::Terminal, theme_.inkSecondary, 14), "本机环境");
+    locAct->setCheckable(true);
+    locAct->setChecked(isLocal);
+    CleanMenu::setShortcutHint(locAct, "真实本机直跑");
+    connect(locAct, &QAction::triggered, this, [this]() {
+        activeThread_.runMode = "local";
+        storage_->saveThread(activeThread_);
+        syncSummaries();
+    });
+
+    if (!activeThread_.workflowId.isEmpty()) {
+        menu.addSeparator();
+        menu.addSectionTitle("画布调试");
+        QAction* dryAct = menu.addAction(renderVectorIcon(IconId::Play, theme_.inkSecondary, 14), "拓扑空跑");
+        dryAct->setCheckable(true);
+        dryAct->setChecked(isDryRun);
+        CleanMenu::setShortcutHint(dryAct, "模拟 · 0 费用");
+        connect(dryAct, &QAction::triggered, this, [this]() {
+            activeThread_.runMode = "dry_run";
+            storage_->saveThread(activeThread_);
+            syncSummaries();
+        });
+        menu.addSeparator();
+    } else {
+        menu.addSeparator();
+        // Default Codex Agent permissions, workspace & foundational tools
+        menu.addSectionTitle("工具权限");
+        auto addPolicy = [&](const QString& key, const QString& label, const QString& hint) {
+            QAction* act = menu.addAction(renderVectorIcon(IconId::Shield, theme_.inkSecondary, 14), label);
+            act->setCheckable(true);
+            act->setChecked(toolApprovalPolicy_ == key);
+            CleanMenu::setShortcutHint(act, hint);
+            connect(act, &QAction::triggered, this, [this, key]() {
+                toolApprovalPolicy_ = key;
+                saveDefaultAgentSettings();
+                syncSummaries();
+            });
+        };
+        addPolicy("auto", "自动放行", "区内读写");
+        addPolicy("ask", "严格审批", "写前确认");
+        addPolicy("readonly", "只读探索", "仅读搜");
+
+        menu.addSeparator();
+        const QString ws = resolveEffectiveWorkspace();
+        QString wsShort = QFileInfo(ws).fileName();
+        if (wsShort.isEmpty()) wsShort = ws;
+        if (wsShort.size() > 14) wsShort = wsShort.left(14) + "…";
+        QAction* wsAct = menu.addAction(renderVectorIcon(IconId::Folder, theme_.inkSecondary, 14), "工作目录…");
+        CleanMenu::setShortcutHint(wsAct, wsShort);
+        connect(wsAct, &QAction::triggered, this, [this]() { chooseProjectWorkspace(activeProject_.id); });
+
+        const auto tlSum = ToolLibrary::summarize(storage_.get(), ws, dataDir_);
+        QAction* tlAct = menu.addAction(renderVectorIcon(IconId::Wrench, theme_.inkSecondary, 14), "打开独立工具库…");
+        CleanMenu::setShortcutHint(tlAct, QString("%1 可用·按需自查").arg(tlSum.enabledExecutable));
+        connect(tlAct, &QAction::triggered, this, &MainWindow::openToolLibrary);
+
+        auto* ctxSub = menu.addCleanMenu("上下文预算", renderVectorIcon(IconId::Layers, theme_.inkSecondary, 14));
+        CleanMenu::setShortcutHint(ctxSub->menuAction(), QString("%1K").arg(contextWindowTokens_ / 1000));
+        ctxSub->setMinCardWidth(240);
+        ctxSub->addSectionTitle("自动残差压缩阈值（80% 触发）");
+        auto addBudget = [&](int tokens, const QString& label, const QString& hint) {
+            QAction* ba = ctxSub->addAction(label);
+            ba->setCheckable(true);
+            ba->setChecked(contextWindowTokens_ == tokens);
+            CleanMenu::setShortcutHint(ba, hint);
+            connect(ba, &QAction::triggered, this, [this, tokens]() {
+                contextWindowTokens_ = tokens;
+                saveDefaultAgentSettings();
+            });
+        };
+        addBudget(28000, "32K 窗口（28K 安全线）", "极轻省");
+        addBudget(56000, "64K 窗口（56K 安全线）", "本地 3090 推荐");
+        addBudget(112000, "128K 窗口（112K 安全线）", "宽窗");
+        addBudget(220000, "256K 窗口（220K 安全线）", "超长");
+
+        QAction* supAct = menu.addAction(renderVectorIcon(IconId::Eye, theme_.inkSecondary, 14), "旁侧监工（拦截空转）");
+        supAct->setCheckable(true);
+        supAct->setChecked(enableSupervisor_);
+        CleanMenu::setShortcutHint(supAct, enableSupervisor_ ? "已开启" : "已关闭");
+        connect(supAct, &QAction::triggered, this, [this](bool checked) {
+            enableSupervisor_ = checked;
+            saveDefaultAgentSettings();
+        });
+
+        auto* rndSub = menu.addCleanMenu("单轮工具轮数上限", renderVectorIcon(IconId::Repeat, theme_.inkSecondary, 14));
+        CleanMenu::setShortcutHint(rndSub->menuAction(), maxToolRounds_ == 0 ? QString("无限") : QString("%1 轮").arg(maxToolRounds_));
+        rndSub->setMinCardWidth(256);
+        rndSub->addSectionTitle("长任务续航策略（旁侧监工判空转 + 自动残差压缩）");
+        auto addRounds = [&](int lim, const QString& label, const QString& hint) {
+            QAction* ra = rndSub->addAction(label);
+            ra->setCheckable(true);
+            ra->setChecked(maxToolRounds_ == lim);
+            CleanMenu::setShortcutHint(ra, hint);
+            connect(ra, &QAction::triggered, this, [this, lim]() {
+                maxToolRounds_ = lim;
+                saveDefaultAgentSettings();
+            });
+        };
+        addRounds(0,   "无限续航（直到任务完成）", "长任务推荐");
+        addRounds(100, "100 轮（到达后询问续跑）", "分段确认");
+        addRounds(300, "300 轮（到达后询问续跑）", "超长分段");
+        addRounds(50,  "50 轮（到达后询问续跑）",  "轻量护栏");
+        menu.addSeparator();
+    }
+
+    QAction* provAct = menu.addAction(renderVectorIcon(IconId::Cpu, theme_.inkSecondary, 14), "管理大模型 API…");
+    connect(provAct, &QAction::triggered, this, [this]() {
+        ProvidersDialog dlg(storage_.get(), llmClient_, this);
+        dlg.exec();
+        workbench_->inspector()->setProviders(storage_->listProviders());
+        syncSummaries();
+    });
+
+    QAction* engAct = menu.addAction(renderVectorIcon(IconId::Sliders, theme_.inkSecondary, 14), "切换 API / 外部 CLI 引擎…");
+    connect(engAct, &QAction::triggered, this, &MainWindow::openAiEngineDialog);
+
+    menu.execAlignedAbove(anchor, false, 6);
+}
+
+void MainWindow::showSettingsMenu(QWidget* anchor) {
+    CleanMenu menu(theme_, this);
+    menu.setMinCardWidth(214);
+
+    const auto provCount = storage_->listProviders().size();
+    QAction* provAct = menu.addAction(provCount > 0 ? QString("大模型 API 配置 (%1)…").arg(provCount) : QString("大模型 API 配置…"));
+    connect(provAct, &QAction::triggered, this, [this]() {
+        ProvidersDialog dlg(storage_.get(), llmClient_, this);
+        dlg.exec();
+        workbench_->inspector()->setProviders(storage_->listProviders());
+        syncSummaries();
+    });
+
+    QAction* engAct = menu.addAction("AI 引擎与本地桥接…");
+    connect(engAct, &QAction::triggered, this, &MainWindow::openAiEngineDialog);
+
+    QAction* expAct = menu.addAction("导出智能体为插件包…");
+    connect(expAct, &QAction::triggered, this, [this]() {
+        if (dirty_) saveCurrentWorkflow(true);
+        currentWorkflow_.graph = workbench_->canvas()->exportGraph();
+        ExportDialog dlg(currentWorkflow_, QDir(dataDir_).filePath("exports"), this);
+        dlg.exec();
+    });
+
+    menu.addSeparator();
+    QAction* themeAct = menu.addAction(theme_.dark ? "切换为浅色主题" : "切换为深色主题");
+    connect(themeAct, &QAction::triggered, this, [this]() { setDarkMode(!theme_.dark); });
+
+    menu.addSeparator();
+    QAction* memAct = menu.addAction(currentMemorySummary());
+    memAct->setEnabled(false);
+
+    menu.execAlignedBelow(anchor, false, 6);
+}
+
+void MainWindow::showAddNodeMenu(const QPoint& globalPos, const QPointF& scenePos) {
+    CleanMenu menu(theme_, this);
+    menu.setMinCardWidth(196);
+    const std::vector<std::pair<QString, QString>> cats = {
+        {"agents", "智能体"}, {"control", "流程控制"}, {"tools", "工具"}
+    };
+    for (size_t c = 0; c < cats.size(); ++c) {
+        if (c > 0) menu.addSeparator();
+        for (const auto& meta : allNodeMetas()) {
+            if (meta.category != cats[c].first) continue;
+            QAction* act = menu.addAction(renderVectorIcon(nodeTypeIconId(meta.type), theme_.inkPrimary, 15), meta.displayName);
+            connect(act, &QAction::triggered, this, [this, t = meta.type, scenePos]() {
+                pushUndoSnapshot();
+                NodeSpec spec = createDefaultNode(t, scenePos);
+                spec.description = nodeMeta(t).shortDesc.left(6);
+                workbench_->canvas()->addNode(spec, true);
+                workbench_->inspector()->inspectNode(spec);
+            });
+        }
+    }
+    const auto bps = storage_->listBlueprints();
+    if (!bps.empty()) {
+        menu.addSeparator();
+        auto* bpMenu = menu.addCleanMenu("我的复用积木");
+        bpMenu->setMinCardWidth(186);
+        for (const auto& bp : bps) {
+            QAction* act = bpMenu->addAction(renderVectorIcon(nodeTypeIconId(bp.nodeType), theme_.inkPrimary, 15), bp.name);
+            connect(act, &QAction::triggered, this, [this, bp, scenePos]() {
+                pushUndoSnapshot();
+                NodeSpec spec = bp.nodeTemplate;
+                spec.id = generateId("n");
+                spec.position = scenePos;
+                spec.label = bp.name;
+                workbench_->canvas()->addNode(spec, true);
+                workbench_->inspector()->inspectNode(spec);
+            });
+        }
+    }
+    menu.execAtPoint(globalPos);
+}
+
+// ==================== Direct Codex Chat vs Workflow Loop ====================
+
+static QString buildFolderTreeContext(const QString& dirPath) {
+    static const QSet<QString> kSkip = {".git", ".agentflow_tmp", "node_modules", "__pycache__", ".vs", ".idea", "CMakeFiles", ".venv", "venv"};
+    const QDir rootDir(dirPath);
+    if (!rootDir.exists()) return {};
+    QStringList lines;
+    QStringList queue{dirPath};
+    int count = 0;
+    while (!queue.isEmpty() && count < 160) {
+        const QString cur = queue.takeFirst();
+        QDir d(cur);
+        for (const QFileInfo& fi : d.entryInfoList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot, QDir::DirsFirst | QDir::Name | QDir::IgnoreCase)) {
+            if (fi.isDir() && kSkip.contains(fi.fileName())) continue;
+            const QString rel = QDir::cleanPath(rootDir.relativeFilePath(fi.absoluteFilePath()));
+            lines << (fi.isDir() ? (rel + "/") : QString("%1 (%2 B)").arg(rel).arg(fi.size()));
+            if (fi.isDir()) queue.append(fi.absoluteFilePath());
+            if (++count >= 160) { lines << "... (truncated)"; break; }
+        }
+    }
+    return lines.join('\n');
+}
+
+void MainWindow::handleUserTask(const QString& taskText, const std::vector<ComposerContextItem>& contextItems) {
+    // If a prior run was still in progress when the user sent a new follow-up, finalize & commit it BEFORE reading priorHistory!
+    if (defaultAgent_->isRunning() || engine_->isRunning()) {
+        stopAllExecution();
+    }
+
+    if (activeThread_.title == "新对话" && !taskText.trimmed().isEmpty()) {
+        QString t = taskText.trimmed().simplified();
+        if (t.size() > 18) t = t.left(18) + "…";
+        activeThread_.title = t;
+        storage_->saveThread(activeThread_);
+        updateThreadBreadcrumb();
+        refreshSidebar();
+    }
+
+    // Grab exact prior thread history BEFORE appending the current user turn (zero race / zero duplicate guessing)
+    const auto priorHistory = storage_->listThreadMessages(activeThread_.id);
+
+    QStringList attachedFiles;
+    QStringList persistedTags;
+    QString extraContext;
+
+    for (const auto& item : contextItems) {
+        if (item.kind == "file") {
+            attachedFiles << item.value;
+            persistedTags << item.label;
+        } else if (item.kind == "folder") {
+            persistedTags << item.label;
+            const QString tree = buildFolderTreeContext(item.value);
+            extraContext += QString("\n\n--- Attached Folder Context: %1 ---\n%2").arg(item.value, tree.isEmpty() ? QString("(empty directory)") : tree);
+        } else if (item.kind == "skill") {
+            persistedTags << ("Skill:" + item.label);
+            QFile sf(item.value);
+            if (sf.open(QIODevice::ReadOnly)) {
+                extraContext += QString("\n\n--- Active Skill: %1 (%2) ---\nFollow these skill instructions carefully for this task:\n%3")
+                                    .arg(item.label, item.value, QString::fromUtf8(sf.read(24576)));
+            }
+        } else if (item.kind == "url") {
+            persistedTags << ("URL:" + item.label);
+            extraContext += QString("\n\n--- Attached Web URL ---\nPlease fetch and reference this URL via web_fetch: %1").arg(item.value);
+        } else if (item.kind == "browser") {
+            persistedTags << ("浏览器:" + item.label);
+            extraContext += QString("\n\n--- Attached Live Browser Page ---\nPlease inspect this live web page via browser_inspect (check DOM, console errors, and visual screenshot): %1").arg(item.value);
+        }
+    }
+
+    ThreadMessage uMsg;
+    uMsg.threadId = activeThread_.id;
+    uMsg.role = "user";
+    uMsg.kind = "text";
+    uMsg.content = taskText;
+    if (!persistedTags.isEmpty()) uMsg.meta.insert("attachments", QJsonArray::fromStringList(persistedTags));
+    storage_->appendThreadMessage(uMsg);
+    if (clearThreadBtn_) clearThreadBtn_->setVisible(true);
+
+    if (activeThread_.workflowId.isEmpty()) {
+        executeDirectChat(taskText, attachedFiles, priorHistory, extraContext);
+        return;
+    }
+
+    QString fullInput = taskText + extraContext;
+    for (const QString& fp : attachedFiles) {
+        QFile f(fp);
+        if (f.open(QIODevice::ReadOnly)) {
+            fullInput += QString("\n\n--- 附加文件：%1 ---\n%2").arg(QFileInfo(fp).fileName(), QString::fromUtf8(f.read(24576)));
+        }
+    }
+    // Build concise multi-turn history transcript for custom workflows too (never discard prior thread context!)
+    QString historyTranscript;
+    if (!priorHistory.empty()) {
+        QStringList histLines;
+        const int startIdx = qMax(0, static_cast<int>(priorHistory.size()) - 10);
+        for (int i = startIdx; i < static_cast<int>(priorHistory.size()); ++i) {
+            const auto& m = priorHistory[static_cast<size_t>(i)];
+            if (m.role != "user" && m.role != "assistant") continue;
+            const QString body = m.content.trimmed().left(1800);
+            if (body.isEmpty()) continue;
+            histLines << QString("[%1]\n%2").arg(m.role == "user" ? "用户" : "助手", body);
+        }
+        historyTranscript = histLines.join("\n\n");
+    }
+    executeWorkflowLoop(fullInput, historyTranscript);
+}
+
+void MainWindow::cleanupDirectCli() {
+    if (directCliTimer_) {
+        directCliTimer_->stop();
+        directCliTimer_->deleteLater();
+        directCliTimer_ = nullptr;
+    }
+    if (directCliProc_) {
+        if (directCliProc_->state() != QProcess::NotRunning) {
+            directCliProc_->kill();
+            directCliProc_->waitForFinished(400);
+        }
+        directCliProc_->deleteLater();
+        directCliProc_ = nullptr;
+    }
+}
+
+void MainWindow::executeDirectChat(const QString& taskText,
+                                   const QStringList& attachedFiles,
+                                   const std::vector<ThreadMessage>& priorHistory,
+                                   const QString& extraPromptContext) {
+    const quint64 token = ++directChatToken_;
+    const QString workspace = resolveEffectiveWorkspace();
+    const QString effectiveTaskText = extraPromptContext.isEmpty() ? taskText : (taskText + extraPromptContext);
+    const auto& history = priorHistory;
+
+    if (aiConfig_.driver == "cli") {
+        const QString cmdLine = aiConfig_.cliCommand.trimmed();
+        if (cmdLine.isEmpty()) {
+            threadPane_->appendAssistantMessage("尚未配置外部 CLI 命令，请点击左侧「模型与引擎」填写（如 `codex exec` 或 `claude -p`），或切换为内置大模型 API。", "提示");
+            return;
+        }
+        cleanupDirectCli();
+        threadPane_->setArchitectBusy(true, QString("正在通过 %1 回复…").arg(cmdLine.section(' ', 0, 0)));
+
+        QString transcript;
+        const int startIdx = qMax(0, static_cast<int>(history.size()) - 14);
+        for (int i = startIdx; i < static_cast<int>(history.size()); ++i) {
+            const auto& m = history[i];
+            transcript += QString("[%1]\n%2\n\n").arg(m.role == "user" ? "用户" : "助手", m.content.left(2000));
+        }
+        QString fullInput = effectiveTaskText;
+        for (const QString& fp : attachedFiles) {
+            QFile f(fp);
+            if (f.open(QIODevice::ReadOnly)) {
+                fullInput += QString("\n\n--- 附加文件：%1 ---\n%2").arg(QFileInfo(fp).fileName(), QString::fromUtf8(f.read(24576)));
+            }
+        }
+        transcript += QString("[用户]\n%1").arg(fullInput);
+
+        auto* proc = new QProcess(this);
+        directCliProc_ = proc;
+        if (QFileInfo::exists(workspace) && QFileInfo(workspace).isDir()) {
+            proc->setWorkingDirectory(workspace);
+        }
+        auto* timer = new QTimer(this);
+        timer->setSingleShot(true);
+        directCliTimer_ = timer;
+        auto doneFlag = std::make_shared<bool>(false);
+
+        auto finishCli = [this, token, proc, timer, doneFlag, cmdLine](const QString& out, const QString& err) {
+            if (*doneFlag) return;
+            *doneFlag = true;
+            if (timer) { timer->stop(); timer->deleteLater(); }
+            if (proc) proc->deleteLater();
+            if (token != directChatToken_) return;
+            threadPane_->setArchitectBusy(false);
+            const QString reply = !out.trimmed().isEmpty() ? out.trimmed() : QString("CLI 执行失败：%1").arg(err);
+            const QString meta = QString("CLI · %1").arg(cmdLine.section(' ', 0, 0));
+            ThreadMessage am; am.threadId = activeThread_.id; am.role = "assistant"; am.kind = "text"; am.content = reply;
+            am.meta = QJsonObject{{"metaLine", meta}};
+            storage_->appendThreadMessage(am);
+            threadPane_->appendAssistantMessage(reply, meta);
+            refreshSidebar();
+        };
+
+        connect(timer, &QTimer::timeout, this, [proc, finishCli]() {
+            if (proc && proc->state() != QProcess::NotRunning) proc->kill();
+            finishCli("", "请求超时（120 秒）");
+        });
+        connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [proc, finishCli](int, QProcess::ExitStatus) {
+            finishCli(proc ? QString::fromUtf8(proc->readAllStandardOutput()) : QString(),
+                      proc ? QString::fromUtf8(proc->readAllStandardError()) : QString());
+        });
+        connect(proc, &QProcess::errorOccurred, this, [proc, finishCli](QProcess::ProcessError e) {
+            if (e == QProcess::FailedToStart) finishCli("", proc ? proc->errorString() : QString("无法启动 CLI"));
+        });
+#ifdef Q_OS_WIN
+        proc->start("cmd.exe", {"/C", cmdLine});
+#else
+        proc->start("/bin/sh", {"-c", cmdLine});
+#endif
+        timer->start(120000);
+        proc->write(transcript.toUtf8());
+        proc->closeWriteChannel();
+        return;
+    }
+
+    // Native Codex Default Agent Engine (multi-turn tool loop + 9 foundational tools!)
+    const auto provOpt = resolveEffectiveProvider();
+    if (!provOpt.has_value()) {
+        threadPane_->appendAssistantMessage(
+            QString("默认智能体（Codex 原生工具引擎）已就绪，但尚未配置大模型 API。\n\n"
+                    "• 当前工作目录：%1\n"
+                    "• 已内置 15 项基础、联网、上下文与视控工具：shell_command、read_file、list_dir、grep_files、apply_patch、write_file、update_plan、web_search、web_fetch、view_image、unfold_turn、spawn_subagent、save_project_memory、browser_inspect、computer_use（输入 `/tools` 或 `/context` 查看）。\n"
+                    "• 点击左下角模型按钮或左侧「模型与引擎」填入任意 OpenAI / DeepSeek / Claude / Gemini / Ollama Key 即可立即开始自主执行任务。")
+                .arg(workspace),
+            "未配置模型");
+        return;
+    }
+
+    DefaultAgentTurnConfig cfg;
+    cfg.provider = *provOpt;
+    cfg.modelOverride = aiConfig_.modelOverride;
+    cfg.workspacePath = workspace;
+    cfg.dataDir = dataDir_;
+    cfg.projectId = activeProject_.id;
+    cfg.threadId = activeThread_.id;
+    cfg.executionEnv = (activeThread_.runMode == "local" || activeThread_.runMode == "live") ? "local" : "sandbox";
+    cfg.approvalPolicy = toolApprovalPolicy_;
+    cfg.maxToolRounds = maxToolRounds_;
+    cfg.enableSupervisor = enableSupervisor_;
+    cfg.contextWindowTokens = contextWindowTokens_;
+    reloadDisabledToolsFromLibrary();
+    cfg.disabledTools = disabledTools_;
+    {
+        QStringList mcpLines;
+        for (const auto& s : loadMcpServers(storage_.get())) {
+            if (!s.enabled) continue;
+            mcpLines << QString("- %1 (%2): %3 %4").arg(s.name, s.transport, s.commandOrUrl, s.args).trimmed();
+        }
+        cfg.mcpSummary = mcpLines.join('\n');
+    }
+
+    activeSteps_.clear();
+    defaultAgentBadges_.clear();
+    if (currentWorkflow_.id != "builtin_default_agent") {
+        loadDefaultAgentCanvas();
+    } else {
+        workbench_->canvas()->clearRunVisualState();
+    }
+    workbench_->beginExecutionMonitor("默认智能体 · 核心循环");
+    threadPane_->beginLiveRun("默认智能体", "tool_agent");
+    defaultAgent_->startTurn(cfg, history, effectiveTaskText, attachedFiles);
+}
+
+void MainWindow::executeWorkflowLoop(const QString& fullInput, const QString& priorHistoryTranscript) {
+    if (engine_->isRunning()) engine_->stopRun();
+    if (dirty_) saveCurrentWorkflow(true);
+    currentWorkflow_.graph = workbench_->canvas()->exportGraph();
+
+    const QString mode = activeThread_.runMode.isEmpty() ? "sandbox" : activeThread_.runMode;
+    activeSteps_.clear();
+    workbench_->canvas()->clearRunVisualState();
+    workbench_->inspector()->setRunSteps({});
+    workbench_->beginExecutionMonitor(currentWorkflow_.name);
+    threadPane_->beginLiveRun(currentWorkflow_.name, mode);
+
+    const QString contextualText = priorHistoryTranscript.trimmed().isEmpty()
+                                       ? fullInput
+                                       : QString("【本会话前序对话历史】\n%1\n\n【当前用户新指令】\n%2").arg(priorHistoryTranscript, fullInput);
+    QJsonObject inp{{"text", contextualText}, {"latest_user_message", fullInput}};
+    if (!priorHistoryTranscript.trimmed().isEmpty()) inp.insert("history", priorHistoryTranscript);
+    engine_->startRun(currentWorkflow_, mode, inp, 0);
+}
+
+void MainWindow::stopAllExecution() {
+    ++directChatToken_;
+    cleanupDirectCli();
+    if (defaultAgent_->isRunning()) defaultAgent_->stop();
+    if (engine_->isRunning()) engine_->stopRun();
+    if (architect_->isBusy()) architect_->cancel();
+    threadPane_->setArchitectBusy(false);
+}
+
+// ==================== Signal Wiring ====================
+
+void MainWindow::wireAllSignals() {
+    connect(sidebar_, &SidebarPanel::collapseRequested, this, [this]() {
+        sidebar_->setVisible(false);
+        updateThreadBreadcrumb();
+    });
+    connect(sidebar_, &SidebarPanel::toggleThemeRequested, this, [this]() { setDarkMode(!theme_.dark); });
+    connect(sidebar_, &SidebarPanel::settingsMenuRequested, this, &MainWindow::showSettingsMenu);
+    connect(sidebar_, &SidebarPanel::newThreadRequested, this, [this](const QString& pid) {
+        setAgentStoreOpen(false);
+        createNewThread(pid);
+    });
+    connect(sidebar_, &SidebarPanel::newProjectRequested, this, &MainWindow::createNewProject);
+    connect(sidebar_, &SidebarPanel::workflowsMenuRequested, this, [this](QWidget*) {
+        // Left sidebar "智能体库" opens the full Agent Library Manager
+        openAgentLibrary();
+    });
+    connect(sidebar_, &SidebarPanel::openToolLibraryRequested, this, &MainWindow::openToolLibrary);
+    connect(sidebar_, &SidebarPanel::openEngineDialogRequested, this, &MainWindow::openAiEngineDialog);
+    connect(sidebar_, &SidebarPanel::threadSelected, this, [this](const QString& tid) {
+        setAgentStoreOpen(false);
+        if (tid != activeThread_.id) loadThread(tid);
+    });
+    connect(sidebar_, &SidebarPanel::threadRenameRequested, this, [this](const QString& tid) {
+        const auto opt = storage_->getThread(tid);
+        if (!opt) return;
+        bool ok = false;
+        const QString next = QInputDialog::getText(this, "重命名对话", "新标题：", QLineEdit::Normal, opt->title, &ok);
+        if (ok && !next.trimmed().isEmpty()) {
+            ThreadRecord r = *opt;
+            r.title = next.trimmed();
+            storage_->saveThread(r);
+            if (tid == activeThread_.id) {
+                activeThread_.title = r.title;
+                updateThreadBreadcrumb();
+            }
+            refreshSidebar();
+        }
+    });
+    connect(sidebar_, &SidebarPanel::threadDeleteRequested, this, [this](const QString& tid) {
+        if (QMessageBox::question(this, "删除对话",
+                                  "将永久删除该对话的聊天记录与工具上下文，确定继续？",
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+            return;
+        }
+        storage_->deleteThread(tid);
+        const auto rest = storage_->listThreads();
+        if (rest.empty()) ensureDefaultProjectAndThread();
+        else if (tid == activeThread_.id) loadThread(rest.front().id);
+        else refreshSidebar();
+    });
+    connect(sidebar_, &SidebarPanel::projectWorkspaceChangeRequested, this, &MainWindow::chooseProjectWorkspace);
+    connect(sidebar_, &SidebarPanel::projectRenameRequested, this, [this](const QString& pid) {
+        for (auto p : storage_->listProjects()) {
+            if (p.id != pid) continue;
+            bool ok = false;
+            const QString next = QInputDialog::getText(this, "重命名项目", "新名称：", QLineEdit::Normal, p.name, &ok);
+            if (ok && !next.trimmed().isEmpty()) {
+                p.name = next.trimmed();
+                storage_->saveProject(p);
+                if (pid == activeProject_.id) {
+                    activeProject_.name = p.name;
+                    updateThreadBreadcrumb();
+                }
+                refreshSidebar();
+            }
+            break;
+        }
+    });
+    connect(sidebar_, &SidebarPanel::projectDeleteRequested, this, [this](const QString& pid) {
+        if (QMessageBox::question(this, "删除项目", "将同时删除该项目下的对话历史，确定继续？") != QMessageBox::Yes) return;
+        storage_->deleteProject(pid);
+        ensureDefaultProjectAndThread();
+        refreshSidebar();
+    });
+
+    // Thread Pane
+    connect(threadPane_, &AiCopilotPane::runTaskRequested, this, &MainWindow::handleUserTask);
+    connect(threadPane_, &AiCopilotPane::stopExecutionRequested, this, &MainWindow::stopAllExecution);
+    connect(threadPane_, &AiCopilotPane::humanDecisionSubmitted, this, [this](const HumanDecision& dec) {
+        if (defaultAgent_->isWaitingApproval()) {
+            defaultAgent_->submitApproval(dec.approved, dec.feedback);
+        } else {
+            engine_->submitHumanDecision(dec);
+        }
+    });
+    connect(threadPane_, &AiCopilotPane::focusStepNodeRequested, this, &MainWindow::inspectNodeById);
+    connect(threadPane_, &AiCopilotPane::openFileRequested, this, &MainWindow::openFileInRightPane);
+    connect(threadPane_, &AiCopilotPane::plusMenuRequested, this, &MainWindow::showComposerPlusMenu);
+    connect(threadPane_, &AiCopilotPane::loopPickerRequested, this, &MainWindow::showComposerLoopMenu);
+    connect(threadPane_, &AiCopilotPane::runModePickerRequested, this, &MainWindow::showRunModeMenu);
+    connect(threadPane_, &AiCopilotPane::openEngineSettingsRequested, this, &MainWindow::openAiEngineDialog);
+    connect(threadPane_, &AiCopilotPane::inspectToolsRequested, this, &MainWindow::showToolsStatusCard);
+    connect(threadPane_, &AiCopilotPane::inspectContextRequested, this, &MainWindow::showContextStatusCard);
+    connect(threadPane_, &AiCopilotPane::compactContextRequested, this, &MainWindow::runManualContextCompaction);
+    connect(threadPane_, &AiCopilotPane::forgetProjectMemoryRequested, this, &MainWindow::clearActiveProjectMemories);
+    connect(threadPane_, &AiCopilotPane::undoRequested, this, &MainWindow::performUndo);
+    connect(threadPane_, &AiCopilotPane::focusNodeRequested, this, &MainWindow::inspectNodeById);
+
+    // Default Codex Agent Engine callbacks
+    connect(defaultAgent_, &DefaultAgentEngine::statusUpdated, this, [this](const QString& txt) {
+        threadPane_->updateLiveStatusText(txt);
+    });
+    connect(defaultAgent_, &DefaultAgentEngine::streamDeltaUpdated, this, [this](const QString& status, const QString& phase, const QString& preview) {
+        threadPane_->updateLiveStream(status, phase, preview);
+    });
+    connect(defaultAgent_, &DefaultAgentEngine::loopNodeActivated, this, [this](const QString& nodeId, const QString& wireId, const QString& state, int roundIdx, const QString& detail) {
+        if (currentWorkflow_.id != "builtin_default_agent") return;
+        // Mark previously running nodes completed while lighting the newly active node & incoming wire!
+        for (auto it = defaultAgentBadges_.begin(); it != defaultAgentBadges_.end(); ++it) {
+            if (it.value().status == "running" || it.value().status == "waiting_human") {
+                it.value().status = "completed";
+                it.value().liveDetail.clear();
+            }
+        }
+        defaultAgentBadges_[nodeId] = NodeRunBadge{state, qMax(1, roundIdx), detail};
+        workbench_->canvas()->setRunVisualState(defaultAgentBadges_, wireId);
+
+        QString nodeLabel = nodeId;
+        if (const auto* n = currentWorkflow_.graph.findNode(nodeId)) nodeLabel = n->label;
+        workbench_->setActiveExecutionNode(nodeId, nodeLabel, state, roundIdx, detail);
+    });
+    connect(defaultAgent_, &DefaultAgentEngine::nodeLogAppended, this, [this](const QString& nodeId, const QString& nodeLabel, const QString& line, bool replaceStream) {
+        if (currentWorkflow_.id != "builtin_default_agent") return;
+        workbench_->appendNodeLog(nodeId, nodeLabel, line, replaceStream);
+    });
+    connect(defaultAgent_, &DefaultAgentEngine::toolStepStarted, this, [this](const QString& summary, int) {
+        threadPane_->updateLiveRunSteps(activeSteps_, summary);
+    });
+    connect(defaultAgent_, &DefaultAgentEngine::toolStepCompleted, this, [this](const StepRecord& st, const std::vector<StepRecord>& allSteps) {
+        activeSteps_ = allSteps;
+        if (currentWorkflow_.id == "builtin_default_agent") {
+            workbench_->inspector()->setRunSteps(activeSteps_);
+        }
+        if (workbench_ && !workbench_->isHidden() && workbench_->mode() == WorkbenchPane::Mode::Files &&
+            (st.nodeLabel.contains("write_file") || st.nodeLabel.contains("apply_patch"))) {
+            workbench_->fileViewer()->refreshWorkspace();
+        }
+        threadPane_->updateLiveRunSteps(activeSteps_);
+    });
+    connect(defaultAgent_, &DefaultAgentEngine::planUpdated, this, [this](const QString& exp, const std::vector<PlanStepItem>& items) {
+        threadPane_->updateLivePlan(exp, items);
+    });
+    connect(defaultAgent_, &DefaultAgentEngine::approvalRequested, this, [this](const HumanWaitPayload& wp) {
+        threadPane_->showInlineHumanGate(wp);
+    });
+    connect(defaultAgent_, &DefaultAgentEngine::milestoneReached, this, [this](const QString& threadId, const QString& title, const QString& detail) {
+        const QString targetTid = threadId.isEmpty() ? activeThread_.id : threadId;
+        if (!targetTid.isEmpty()) {
+            ThreadMessage ms;
+            ms.threadId = targetTid;
+            ms.role = "assistant";
+            ms.kind = "system";
+            ms.content = detail.isEmpty() ? title : QString("%1 — %2").arg(title, detail);
+            ms.meta = QJsonObject{{"milestone", true}, {"title", title}, {"detail", detail}};
+            storage_->appendThreadMessage(ms);
+        }
+        if (targetTid == activeThread_.id) {
+            threadPane_->appendSystemNotice(title, detail);
+        }
+    });
+    connect(defaultAgent_, &DefaultAgentEngine::turnFinished, this, [this](const DefaultAgentFinishedPayload& res) {
+        QJsonArray stepsMeta;
+        for (const auto& s : res.toolSteps) {
+            QJsonObject so{
+                {"stepIndex", s.stepIndex}, {"nodeId", s.nodeId}, {"nodeLabel", s.nodeLabel},
+                {"iteration", s.iteration}, {"status", s.status}, {"routedPort", s.routedPort},
+                {"rawOutput", s.rawOutput.left(1800)}
+            };
+            if (!s.imagePath.isEmpty()) so.insert("imagePath", s.imagePath);
+            stepsMeta.append(so);
+        }
+        const QString stTxt = (res.status == "completed") ? "已完成" : (res.status == "stopped" ? "已停止" : "运行中断");
+        const QString metaLine = res.toolSteps.empty()
+                                     ? QString("默认智能体 · %1").arg(res.modelUsed.isEmpty() ? stTxt : res.modelUsed)
+                                     : QString("默认智能体 · %1 次工具 · %2").arg(res.toolSteps.size()).arg(stTxt);
+        const QString targetThreadId = res.threadId.isEmpty() ? activeThread_.id : res.threadId;
+        ThreadMessage aMsg;
+        aMsg.threadId = targetThreadId;
+        aMsg.role = "assistant";
+        aMsg.kind = res.toolSteps.empty() ? "text" : "run";
+        aMsg.content = res.error.isEmpty() ? res.finalText : res.error;
+        aMsg.meta = QJsonObject{
+            {"metaLine", metaLine},
+            {"isToolRun", true},
+            {"steps", stepsMeta}
+        };
+        storage_->appendThreadMessage(aMsg);
+        if (currentWorkflow_.id == "builtin_default_agent") {
+            for (auto it = defaultAgentBadges_.begin(); it != defaultAgentBadges_.end(); ++it) {
+                if (it.value().status == "running" || it.value().status == "waiting_human") {
+                    it.value().status = (res.status == "completed") ? "completed" : res.status;
+                    it.value().liveDetail.clear();
+                }
+            }
+            workbench_->canvas()->setRunVisualState(defaultAgentBadges_, {});
+            workbench_->finishExecutionMonitor(res.status, res.error.isEmpty() ? stTxt : res.error);
+        }
+        if (targetThreadId == activeThread_.id) {
+            threadPane_->finishLiveRun(res.status, res.finalText, res.error, res.toolSteps);
+        }
+        refreshSidebar();
+    });
+
+    // Loop Architect / Prompt Quality
+    connect(threadPane_, &AiCopilotPane::macroRequested, this, [this](const QString& instruction) {
+        setCanvasOpen(true);
+        architect_->runMacro(workbench_->canvas()->exportGraph(), currentWorkflow_.name, instruction, aiConfig_);
+    });
+    connect(threadPane_, &AiCopilotPane::autoLayoutRequested, this, [this]() {
+        setCanvasOpen(true);
+        pushUndoSnapshot();
+        WorkflowGraph g = workbench_->canvas()->exportGraph();
+        AiArchitect::autoLayoutGraph(g);
+        workbench_->canvas()->loadGraph(g);
+        dirty_ = true;
+        threadPane_->appendSystemNotice("已完成画布自动排版", "支持 Ctrl+Z 撤销。", true);
+    });
+    connect(threadPane_, &AiCopilotPane::microRequested, this, [this](const QString& nodeId, const QString& instruction, bool challengeMode) {
+        setCanvasOpen(true);
+        architect_->runMicro(workbench_->canvas()->exportGraph(), nodeId, instruction, challengeMode, aiConfig_);
+    });
+    connect(threadPane_, &AiCopilotPane::qualityStaticAuditRequested, this, [this]() {
+        setCanvasOpen(true);
+        const WorkflowGraph g = workbench_->canvas()->exportGraph();
+        threadPane_->appendStaticAudit(AiArchitect::runStaticAudit(g), AiArchitect::buildStaticAutoFixPatch(g));
+    });
+    connect(threadPane_, &AiCopilotPane::qualityScanRequested, this, [this](const QString& instruction, bool includeRun, bool autoPolishLoop) {
+        setCanvasOpen(true);
+        std::optional<RunRecord> latest = includeRun ? getLatestWorkflowRun() : std::nullopt;
+        architect_->runQuality(workbench_->canvas()->exportGraph(), instruction, latest, autoPolishLoop, aiConfig_);
+    });
+    connect(threadPane_, &AiCopilotPane::applyPendingPatchRequested, this, [this](const GraphPatch& patch) {
+        applyPatchToCanvas(patch, true, selectedNodeId_);
+    });
+
+    connect(architect_, &AiArchitect::statusUpdated, this, [this](const QString& txt) { threadPane_->setArchitectBusy(true, txt); });
+    connect(architect_, &AiArchitect::roundPatchReady, this, [this](const ArchitectResult& res) {
+        if (res.ok && res.patch.hasGraphChanges()) {
+            applyPatchToCanvas(res.patch, true, selectedNodeId_);
+            threadPane_->appendArchitectResult(res, true);
+        }
+    });
+    connect(architect_, &AiArchitect::finished, this, [this](const ArchitectResult& res) {
+        threadPane_->setArchitectBusy(false);
+        bool applied = false;
+        if (res.ok && res.autoApply && res.patch.hasGraphChanges()) {
+            applyPatchToCanvas(res.patch, true, res.layer == AiLayer::Micro ? selectedNodeId_ : QString());
+            applied = true;
+        }
+        threadPane_->appendArchitectResult(res, applied);
+    });
+
+    // Full-Page WorkBuddy-Style Agent Storefront signals
+    connect(agentStore_, &AgentStorePage::backToChatRequested, this, [this]() { setAgentStoreOpen(false); });
+    connect(agentStore_, &AgentStorePage::libraryChanged, this, [this]() {
+        if (const auto freshThr = storage_->getThread(activeThread_.id)) {
+            activeThread_ = *freshThr;
+        }
+        if (currentWorkflow_.id != "builtin_default_agent" && !storage_->getWorkflow(currentWorkflow_.id).has_value()) {
+            loadDefaultAgentCanvas();
+        } else if (currentWorkflow_.id != "builtin_default_agent") {
+            loadWorkflow(currentWorkflow_.id);
+        }
+        refreshSidebar();
+        syncSummaries();
+    });
+    connect(agentStore_, &AgentStorePage::openAgentCanvasRequested, this, [this](const QString& wfId) {
+        setAgentStoreOpen(false);
+        if (wfId.isEmpty() || wfId == "builtin_default_agent") {
+            loadDefaultAgentCanvas();
+        } else {
+            loadWorkflow(wfId);
+        }
+        setCanvasOpen(true);
+    });
+    connect(agentStore_, &AgentStorePage::summonAgentRequested, this, [this](const QString& wfId, const QString& prefillPrompt) {
+        setAgentStoreOpen(false);
+        if (wfId.isEmpty() || wfId == "builtin_default_agent") {
+            createThreadForAgent({}, "新对话", "sandbox", false);
+        } else if (const auto wfOpt = storage_->getWorkflow(wfId)) {
+            createThreadForAgent(wfOpt->id, wfOpt->name, "sandbox", true);
+        }
+        if (!prefillPrompt.trimmed().isEmpty()) {
+            threadPane_->setComposerDraftText(prefillPrompt);
+        }
+    });
+
+    // Standalone Tool Library page signals
+    connect(toolLibrary_, &ToolLibraryPage::backToChatRequested, this, [this]() { setToolLibraryOpen(false); });
+    connect(toolLibrary_, &ToolLibraryPage::libraryPolicyChanged, this, [this]() {
+        reloadDisabledToolsFromLibrary();
+        syncSummaries();
+    });
+    connect(toolLibrary_, &ToolLibraryPage::globalApprovalPolicyChanged, this, [this](const QString& policy) {
+        toolApprovalPolicy_ = policy;
+        saveDefaultAgentSettings();
+        syncSummaries();
+    });
+
+    // Workbench Pane (Pure Visual Agent Canvas)
+    connect(workbench_, &WorkbenchPane::workflowMenuRequested, this, &MainWindow::showWorkflowManageMenu);
+    connect(workbench_, &WorkbenchPane::closeWorkbenchRequested, this, [this]() { setCanvasOpen(false); });
+    connect(workbench_, &WorkbenchPane::exportPluginRequested, this, [this]() {
+        if (dirty_) saveCurrentWorkflow(true);
+        currentWorkflow_.graph = workbench_->canvas()->exportGraph();
+        ExportDialog dlg(currentWorkflow_, QDir(dataDir_).filePath("exports"), this);
+        dlg.exec();
+    });
+
+    auto* canvas = workbench_->canvas();
+    auto* inspector = workbench_->inspector();
+    connect(canvas, &InfiniteCanvasView::addMenuRequested, this, &MainWindow::showAddNodeMenu);
+    connect(canvas, &InfiniteCanvasView::nodeSelected, this, [this](const QString& nodeId) {
+        selectedNodeId_ = nodeId;
+        const WorkflowGraph g = workbench_->canvas()->exportGraph();
+        if (const auto* n = g.findNode(nodeId)) {
+            workbench_->inspector()->inspectNode(*n);
+            workbench_->inspectNodeLog(n->id, n->label);
+            threadPane_->setSelectedNode(n->id, n->label);
+        }
+    });
+    connect(canvas, &InfiniteCanvasView::wireSelected, this, [this](const QString& wireId) {
+        selectedNodeId_.clear();
+        threadPane_->setSelectedNode({}, {});
+        const WorkflowGraph g = workbench_->canvas()->exportGraph();
+        if (const auto* w = g.findWire(wireId)) workbench_->inspector()->inspectWire(*w, g.findNode(w->sourceNodeId));
+    });
+    connect(canvas, &InfiniteCanvasView::selectionCleared, this, [this]() {
+        selectedNodeId_.clear();
+        threadPane_->setSelectedNode({}, {});
+        workbench_->inspector()->clearSelection();
+    });
+    connect(canvas, &InfiniteCanvasView::graphModified, this, [this]() { dirty_ = true; syncSummaries(); });
+
+    connect(inspector, &InspectorPanel::closeRequested, this, [this]() {
+        selectedNodeId_.clear();
+        threadPane_->setSelectedNode({}, {});
+        workbench_->inspector()->clearSelection();
+    });
+    connect(inspector, &InspectorPanel::nodeChanged, this, [this](const NodeSpec& n) {
+        workbench_->canvas()->updateNode(n);
+        if (n.id == selectedNodeId_) threadPane_->setSelectedNode(n.id, n.label);
+    });
+    connect(inspector, &InspectorPanel::aiMicroRequested, this, [this](const QString& nodeId) {
+        const WorkflowGraph g = workbench_->canvas()->exportGraph();
+        if (const auto* n = g.findNode(nodeId)) {
+            selectedNodeId_ = n->id;
+            threadPane_->setSelectedNode(n->id, n->label);
+        }
+        threadPane_->focusComposer();
+    });
+    connect(inspector, &InspectorPanel::deleteNodeRequested, canvas, &InfiniteCanvasView::removeNode);
+    connect(inspector, &InspectorPanel::duplicateNodeRequested, this, [this](const NodeSpec& src) {
+        pushUndoSnapshot();
+        NodeSpec copy = src;
+        copy.id = generateId("n");
+        copy.position += QPointF(36, 36);
+        copy.label += " 副本";
+        workbench_->canvas()->addNode(copy, true);
+        workbench_->inspector()->inspectNode(copy);
+    });
+    connect(inspector, &InspectorPanel::saveBlueprintRequested, this, [this](const NodeSpec& node) {
+        BlueprintSpec bp;
+        bp.id = generateId("bp");
+        bp.name = node.label.isEmpty() ? "自定义积木" : node.label;
+        bp.description = node.description;
+        bp.nodeType = node.type;
+        bp.nodeTemplate = node;
+        storage_->saveBlueprint(bp);
+        threadPane_->appendSystemNotice(QString("已收藏复用积木「%1」").arg(bp.name), "可在画布左上「+ → 我的复用积木」中调用。");
+    });
+    connect(inspector, &InspectorPanel::wireChanged, canvas, &InfiniteCanvasView::updateWire);
+    connect(inspector, &InspectorPanel::deleteWireRequested, canvas, &InfiniteCanvasView::removeWire);
+
+    // Live ExecutionEngine callbacks
+    connect(engine_, &ExecutionEngine::runStarted, this, [this](const QString& rid) { activeRunId_ = rid; });
+    connect(engine_, &ExecutionEngine::stepStarted, this, [this](int stepIdx, const QString& nodeId, const QString& label, int iter, const QString& wireId) {
+        updateCanvasRunVisuals(static_cast<int>(activeSteps_.size()) - 1, nodeId, iter, wireId, {});
+        workbench_->setActiveExecutionNode(nodeId, label, "running", iter, QString("步骤 #%1").arg(stepIdx));
+        threadPane_->updateLiveRunSteps(activeSteps_, QString("%1（第 %2 轮）").arg(label).arg(iter));
+    });
+    connect(engine_, &ExecutionEngine::nodeLogAppended, this, [this](const QString& nodeId, const QString& nodeLabel, const QString& line, bool replaceStream) {
+        workbench_->appendNodeLog(nodeId, nodeLabel, line, replaceStream);
+    });
+    connect(engine_, &ExecutionEngine::stepCompleted, this, [this](const StepRecord& step) {
+        activeSteps_.push_back(step);
+        const int lastIdx = static_cast<int>(activeSteps_.size()) - 1;
+        workbench_->inspector()->setRunSteps(activeSteps_);
+        updateCanvasRunVisuals(lastIdx);
+        threadPane_->updateLiveRunSteps(activeSteps_);
+    });
+    connect(engine_, &ExecutionEngine::humanWaitRequested, this, [this](const HumanWaitPayload& wp) {
+        updateCanvasRunVisuals(static_cast<int>(activeSteps_.size()) - 1, {}, 0, {}, wp.nodeId);
+        workbench_->setActiveExecutionNode(wp.nodeId, wp.nodeLabel, "waiting_human", 0, "等待人工审批");
+        threadPane_->showInlineHumanGate(wp);
+    });
+    connect(engine_, &ExecutionEngine::runFinished, this, [this](const QString& rid, const QString& status, const QString& err, const QJsonObject& finalOut) {
+        QString deliverable = finalOut.value("deliverable").toString();
+        if (deliverable.trimmed().isEmpty()) deliverable = finalOut.value("text").toString();
+        if (deliverable.trimmed().isEmpty() && !activeSteps_.empty()) {
+            for (int i = static_cast<int>(activeSteps_.size()) - 1; i >= 0; --i) {
+                const QString d = activeSteps_[i].parsedOutput.value("deliverable").toString();
+                if (!d.trimmed().isEmpty()) { deliverable = d; break; }
+                if (!activeSteps_[i].rawOutput.trimmed().isEmpty()) { deliverable = activeSteps_[i].rawOutput; break; }
+            }
+        }
+        QJsonArray stepsMeta;
+        for (const auto& s : activeSteps_) {
+            stepsMeta.append(QJsonObject{
+                {"stepIndex", s.stepIndex}, {"nodeId", s.nodeId}, {"nodeLabel", s.nodeLabel},
+                {"iteration", s.iteration}, {"status", s.status}, {"routedPort", s.routedPort},
+                {"firewallLog", QJsonArray::fromStringList(s.firewallLog)}, {"rawOutput", s.rawOutput.left(1200)}
+            });
+        }
+        ThreadMessage aMsg;
+        aMsg.threadId = activeThread_.id;
+        aMsg.role = "assistant";
+        aMsg.kind = "run";
+        aMsg.content = err.isEmpty() ? deliverable : err;
+        const QString envTag = (activeThread_.runMode == "dry_run")
+                                   ? QString("空跑")
+                                   : ((activeThread_.runMode == "local" || activeThread_.runMode == "live") ? QString("本机") : QString("沙盒"));
+        aMsg.meta = QJsonObject{
+            {"runId", rid},
+            {"metaLine", QString("%1 · %2 · %3 步").arg(currentWorkflow_.name, envTag).arg(activeSteps_.size())},
+            {"steps", stepsMeta}
+        };
+        storage_->appendThreadMessage(aMsg);
+
+        threadPane_->finishLiveRun(status, deliverable, err, activeSteps_);
+        updateCanvasRunVisuals(static_cast<int>(activeSteps_.size()) - 1);
+        workbench_->finishExecutionMonitor(status, err);
+        refreshSidebar();
+    });
+}
+
+// ==================== Local Bridge ====================
+
+void MainWindow::wireLocalBridge() {
+    LocalBridgeServer::Handlers h;
+    h.getHealth = [this]() -> QJsonObject {
+        return {
+            {"ok", true}, {"app", "AgentFlowHarness"}, {"version", "2.1.0"},
+            {"port", static_cast<int>(bridge_->port())},
+            {"projectName", activeProject_.name}, {"threadTitle", activeThread_.title},
+            {"canvasOpen", !workbench_->isHidden()},
+            {"workflowId", currentWorkflow_.id}, {"workflowName", currentWorkflow_.name},
+            {"nodeCount", workbench_->canvas()->nodeCount()}, {"wireCount", workbench_->canvas()->wireCount()}
+        };
+    };
+    h.getWorkflow = [this]() -> QJsonObject {
+        WorkflowRecord rec = currentWorkflow_;
+        rec.graph = workbench_->canvas()->exportGraph();
+        return {
+            {"ok", true}, {"selectedNodeId", selectedNodeId_},
+            {"workflow", QJsonObject{{"id", rec.id}, {"name", rec.name}, {"description", rec.description}, {"graph", rec.graph.toJson()}}}
+        };
+    };
+    h.applyPatch = [this](const QJsonObject& body) -> QJsonObject {
+        const GraphPatch patch = GraphPatch::fromJson(body, workbench_->canvas()->exportGraph());
+        if (!patch.hasGraphChanges() && patch.workflowName.trimmed().isEmpty()) return {{"ok", false}, {"error", "Empty patch"}};
+        setCanvasOpen(true);
+        applyPatchToCanvas(patch, true, selectedNodeId_);
+        const QString msg = patch.summary.isEmpty() ? QString("外部助手已更新工作流画布") : (QString("外部桥接：") + patch.summary);
+        threadPane_->appendSystemNotice(msg, "Ctrl+Z 可撤销。", true);
+        return {{"ok", true}, {"workflowName", currentWorkflow_.name}, {"nodeCount", workbench_->canvas()->nodeCount()}, {"wireCount", workbench_->canvas()->wireCount()}};
+    };
+    h.runAudit = [this]() -> QJsonObject {
+        QJsonObject out = AiArchitect::runStaticAudit(workbench_->canvas()->exportGraph()).toJson();
+        out.insert("ok", true);
+        return out;
+    };
+    h.getLatestRun = [this]() -> QJsonObject {
+        const auto runOpt = getLatestWorkflowRun();
+        if (!runOpt) return {{"ok", true}, {"hasRun", false}};
+        QJsonArray arr;
+        for (const auto& s : runOpt->steps) {
+            arr.append(QJsonObject{{"stepIndex", s.stepIndex}, {"nodeId", s.nodeId}, {"nodeLabel", s.nodeLabel}, {"iteration", s.iteration}, {"firewallLog", QJsonArray::fromStringList(s.firewallLog)}, {"rawOutput", s.rawOutput}});
+        }
+        return {{"ok", true}, {"hasRun", true}, {"run", QJsonObject{{"id", runOpt->id}, {"status", runOpt->status}, {"steps", arr}}}};
+    };
+    h.triggerRun = [this](const QJsonObject& body) -> QJsonObject {
+        if (engine_->isRunning()) return {{"ok", false}, {"error", "Already running"}};
+        const QString inp = body.value("input").toString("外部触发执行任务");
+        if (activeThread_.workflowId.isEmpty() && !currentWorkflow_.id.isEmpty()) {
+            activeThread_.workflowId = currentWorkflow_.id;
+            storage_->saveThread(activeThread_);
+            syncSummaries();
+        }
+        setCanvasOpen(true);
+        threadPane_->appendUserMessage(inp);
+        handleUserTask(inp, {});
+        return {{"ok", true}, {"status", "started"}};
+    };
+    h.getActiveThread = [this]() -> QJsonObject {
+        const bool isDefaultRunning = defaultAgent_ && defaultAgent_->isRunning();
+        const bool isWfRunning = engine_ && engine_->isRunning();
+        const auto& tel = defaultAgent_->lastTelemetry();
+        QJsonArray recent;
+        const auto& steps = isDefaultRunning ? defaultAgent_->activeToolSteps() : activeSteps_;
+        const size_t start = (steps.size() > 10) ? (steps.size() - 10) : 0;
+        for (size_t i = start; i < steps.size(); ++i) {
+            const auto& s = steps[i];
+            recent.append(QJsonObject{
+                {"stepIndex", s.stepIndex},
+                {"iteration", s.iteration},
+                {"status", s.status},
+                {"durationMs", s.durationMs},
+                {"label", s.nodeLabel},
+                {"outputPreview", s.rawOutput.left(240)}
+            });
+        }
+        return {
+            {"ok", true},
+            {"running", isDefaultRunning || isWfRunning},
+            {"engine", isDefaultRunning ? "default_agent" : (isWfRunning ? "workflow" : "idle")},
+            {"waitingApproval", defaultAgent_ && defaultAgent_->isWaitingApproval()},
+            {"enableSupervisor", enableSupervisor_},
+            {"roundCount", isDefaultRunning ? defaultAgent_->currentRoundCount() : 0},
+            {"elapsedSeconds", isDefaultRunning ? static_cast<qint64>(defaultAgent_->elapsedSeconds()) : 0},
+            {"toolStepCount", static_cast<int>(steps.size())},
+            {"workspacePath", resolveEffectiveWorkspace()},
+            {"thread", QJsonObject{
+                {"id", activeThread_.id},
+                {"projectId", activeThread_.projectId},
+                {"title", activeThread_.title},
+                {"workflowId", activeThread_.workflowId},
+                {"runMode", activeThread_.runMode}
+            }},
+            {"telemetry", QJsonObject{
+                {"estimatedTokens", tel.estimatedTokens},
+                {"windowBudgetTokens", tel.windowBudgetTokens},
+                {"usageRatio", tel.usageRatio},
+                {"graphNodeCount", tel.graphNodeCount},
+                {"compactedThroughTurn", tel.compactedThroughTurn},
+                {"compactionCount", tel.compactionCount}
+            }},
+            {"recentSteps", recent}
+        };
+    };
+    h.getThreadTurns = [this](const QString& threadId) -> QJsonObject {
+        const QString tid = (threadId.isEmpty() || threadId == "active") ? activeThread_.id : threadId;
+        const auto turns = storage_->listContextTurns(tid);
+        QJsonArray arr;
+        for (const auto& t : turns) {
+            arr.append(QJsonObject{
+                {"turnNo", t.turnNo},
+                {"folded", t.folded},
+                {"foldNote", t.foldNote},
+                {"rawChars", t.rawChars},
+                {"createdAt", t.createdAt},
+                {"payload", t.rawJson}
+            });
+        }
+        return {{"ok", true}, {"threadId", tid}, {"turnCount", arr.size()}, {"turns", arr}};
+    };
+    h.getThreadContextState = [this](const QString& threadId) -> QJsonObject {
+        const QString tid = (threadId.isEmpty() || threadId == "active") ? activeThread_.id : threadId;
+        const auto stOpt = storage_->getContextState(tid);
+        QString projId = activeProject_.id;
+        if (const auto thrOpt = storage_->getThread(tid)) projId = thrOpt->projectId;
+        QJsonArray mems;
+        for (const auto& m : storage_->listProjectMemories(projId)) {
+            mems.append(QJsonObject{
+                {"id", m.id}, {"category", m.category}, {"content", m.content},
+                {"pinned", m.pinned}, {"updatedAt", m.updatedAt}
+            });
+        }
+        QJsonObject stateObj;
+        if (stOpt.has_value()) {
+            stateObj = QJsonObject{
+                {"threadId", stOpt->threadId},
+                {"compactedThroughTurn", stOpt->compactedThroughTurn},
+                {"compactionCount", stOpt->compactionCount},
+                {"compactionSummary", stOpt->compactionSummary},
+                {"residualDiff", stOpt->residualDiff},
+                {"graphJson", stOpt->graphJson},
+                {"updatedAt", stOpt->updatedAt}
+            };
+        }
+        return {{"ok", true}, {"threadId", tid}, {"projectId", projId}, {"hasState", stOpt.has_value()}, {"state", stateObj}, {"projectMemories", mems}};
+    };
+    h.stopThread = [this](const QString& threadId) -> QJsonObject {
+        const QString tid = (threadId.isEmpty() || threadId == "active") ? activeThread_.id : threadId;
+        const bool wasRunning = (defaultAgent_ && defaultAgent_->isRunning()) || (engine_ && engine_->isRunning());
+        if (tid == activeThread_.id || (defaultAgent_ && defaultAgent_->activeThreadId() == tid) || threadId == "active") {
+            stopAllExecution();
+            return {{"ok", true}, {"threadId", tid}, {"stopped", wasRunning}};
+        }
+        return {{"ok", false}, {"error", QString("Thread '%1' is not the active running thread").arg(tid)}};
+    };
+    bridge_->setHandlers(std::move(h));
+}
+
+void MainWindow::restartLocalBridge() {
+    if (!bridge_) return;
+    if (aiConfig_.bridgeEnabled) bridge_->start(static_cast<quint16>(aiConfig_.bridgePort));
+    else bridge_->stop();
+    refreshSidebar();
+}
+
+void MainWindow::openAiEngineDialog() {
+    QString scriptPath = QDir(QCoreApplication::applicationDirPath()).filePath("bridge/agentflow_bridge.py");
+    if (!QFileInfo::exists(scriptPath)) {
+        scriptPath = QDir::cleanPath(QDir(QCoreApplication::applicationDirPath()).filePath("../bridge/agentflow_bridge.py"));
+    }
+    AiEngineDialog dlg(storage_.get(), llmClient_, aiConfig_, bridge_->isListening(), scriptPath, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        aiConfig_ = dlg.config();
+        aiConfig_.save(*storage_);
+        workbench_->inspector()->setProviders(storage_->listProviders());
+        restartLocalBridge();
+        syncSummaries();
+    }
+}
+
+void MainWindow::openAgentLibrary() {
+    const bool alreadyOpen = (mainViewStack_ && mainViewStack_->currentWidget() == agentStore_);
+    setAgentStoreOpen(!alreadyOpen);
+}
+
+void MainWindow::openToolLibrary() {
+    const bool alreadyOpen = (mainViewStack_ && mainViewStack_->currentWidget() == toolLibrary_);
+    setToolLibraryOpen(!alreadyOpen);
+}
+
+void MainWindow::pushUndoSnapshot() {
+    undoStack_.push_back(workbench_->canvas()->exportGraph());
+    if (undoStack_.size() > 50) undoStack_.erase(undoStack_.begin());
+    redoStack_.clear();
+}
+
+void MainWindow::performUndo() {
+    if (undoStack_.empty()) return;
+    redoStack_.push_back(workbench_->canvas()->exportGraph());
+    WorkflowGraph prev = std::move(undoStack_.back());
+    undoStack_.pop_back();
+    workbench_->canvas()->loadGraph(prev);
+    workbench_->inspector()->clearSelection();
+    selectedNodeId_.clear();
+    threadPane_->setSelectedNode({}, {});
+    dirty_ = true;
+    syncSummaries();
+    threadPane_->appendSystemNotice("已撤销上一步画布变更", "Ctrl+Y 可重做。");
+}
+
+void MainWindow::performRedo() {
+    if (redoStack_.empty()) return;
+    undoStack_.push_back(workbench_->canvas()->exportGraph());
+    WorkflowGraph next = std::move(redoStack_.back());
+    redoStack_.pop_back();
+    workbench_->canvas()->loadGraph(next);
+    workbench_->inspector()->clearSelection();
+    selectedNodeId_.clear();
+    dirty_ = true;
+    syncSummaries();
+}
+
+void MainWindow::applyPatchToCanvas(const GraphPatch& patch, bool pushUndo, const QString& focusNodeId) {
+    if (pushUndo) pushUndoSnapshot();
+    const WorkflowGraph next = AiArchitect::applyGraphPatch(workbench_->canvas()->exportGraph(), patch);
+    if (!patch.workflowName.trimmed().isEmpty()) currentWorkflow_.name = patch.workflowName.trimmed();
+    currentWorkflow_.graph = next;
+    workbench_->canvas()->loadGraph(next);
+    workbench_->setActiveWorkflowName(currentWorkflow_.name);
+    dirty_ = true;
+    if (!focusNodeId.isEmpty()) {
+        if (const auto* n = next.findNode(focusNodeId)) {
+            selectedNodeId_ = n->id;
+            workbench_->inspector()->inspectNode(*n);
+        }
+    } else if (patch.mode == "replace") {
+        selectedNodeId_.clear();
+        workbench_->inspector()->clearSelection();
+        threadPane_->setSelectedNode({}, {});
+    }
+    syncSummaries();
+}
+
+void MainWindow::syncSummaries() {
+    QString modelHint;
+    if (aiConfig_.driver == "cli") {
+        const QString bin = aiConfig_.cliCommand.trimmed().section(' ', 0, 0);
+        modelHint = bin.isEmpty() ? QString("CLI") : QString("CLI · %1").arg(bin);
+    } else if (const auto prov = resolveEffectiveProvider()) {
+        modelHint = prov->name;
+    }
+    const bool usingWf = !activeThread_.workflowId.isEmpty();
+    const QString envLbl = (activeThread_.runMode == "local" || activeThread_.runMode == "live") ? "本机" : "沙盒";
+    if (!usingWf) {
+        const QString pol = (toolApprovalPolicy_ == "ask") ? "审批" : (toolApprovalPolicy_ == "readonly" ? "只读" : "");
+        QString combined = modelHint.isEmpty() ? QString("%1 · 未配模型").arg(envLbl) : QString("%1 · %2").arg(envLbl, modelHint);
+        if (!pol.isEmpty()) combined += QString(" · %1").arg(pol);
+        threadPane_->setActiveModeSummary(currentWorkflow_.name, false, activeThread_.runMode, combined);
+    } else {
+        threadPane_->setActiveModeSummary(currentWorkflow_.name, true, activeThread_.runMode, modelHint);
+    }
+}
+
+void MainWindow::updateCanvasRunVisuals(int replayIdx, const QString& runningNodeId, int runningIter, const QString& runningWireId, const QString& waitingHumanNodeId) {
+    QHash<QString, NodeRunBadge> badges;
+    const int limit = qMin(replayIdx + 1, static_cast<int>(activeSteps_.size()));
+    QString focusWire = runningWireId;
+    for (int i = 0; i < limit; ++i) {
+        const auto& st = activeSteps_[i];
+        badges[st.nodeId] = {"completed", st.iteration, {}};
+        if (i == limit - 1 && focusWire.isEmpty()) focusWire = st.incomingWireId;
+    }
+    if (!runningNodeId.isEmpty()) badges[runningNodeId] = {"running", runningIter, QString("第 %1 轮").arg(qMax(1, runningIter))};
+    if (!waitingHumanNodeId.isEmpty()) badges[waitingHumanNodeId] = {"waiting_human", badges.value(waitingHumanNodeId).iteration, "等待人工审批"};
+    workbench_->canvas()->setRunVisualState(badges, focusWire);
+}
+
+std::optional<RunRecord> MainWindow::getLatestWorkflowRun() const {
+    if (!activeRunId_.isEmpty()) {
+        if (auto r = storage_->getRun(activeRunId_)) return r;
+    }
+    const auto runs = storage_->listRuns(currentWorkflow_.id, 1);
+    if (!runs.empty()) return storage_->getRun(runs.front().id);
+    return std::nullopt;
+}
+
+QString MainWindow::currentMemorySummary() const {
+    QString mem = "-- MB";
+#ifdef Q_OS_WIN
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+        mem = QString("%1 MB").arg(QString::number(static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0), 'f', 1));
+    }
+#endif
+    return QString("原生 C++20 · 内存 %1").arg(mem);
+}
+
+} // namespace af
