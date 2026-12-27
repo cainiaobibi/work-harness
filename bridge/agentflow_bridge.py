@@ -509,6 +509,27 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "required": ["action"],
         },
     },
+
+    # --- 8. Cloud Account & Zero-Secret Sync ---
+    {
+        "name": "agentflow_cloud_sync",
+        "description": "Manage AgentFlowHarness cloud account authentication and zero-secret user data sync (personal agents/workflows, custom tools & library policies, MCP/Skill manifests, software settings/provider metadata, and cross-session memories; API keys & MCP secrets NEVER leave the local machine).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "health", "register", "login", "logout", "sync"]},
+                "serverUrl": {"type": "string", "description": "Optional custom self-hosted cloud sync server URL."},
+                "username": {"type": "string"},
+                "account": {"type": "string", "description": "Username or email for login."},
+                "email": {"type": "string"},
+                "displayName": {"type": "string"},
+                "password": {"type": "string"},
+                "mode": {"type": "string", "enum": ["smart", "pull", "push"], "description": "Sync direction for action='sync' (default 'smart')."},
+                "force": {"type": "boolean", "description": "Force overwrite cloud snapshot when mode='push'."},
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
@@ -624,6 +645,8 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any], port: int) -> dict[str, A
     if name == "agentflow_manage_provider":
         t = 125.0 if args.get("action") == "test" else 30.0
         return call_bridge("POST", "/api/providers", args, port=port, timeout=t)
+    if name == "agentflow_cloud_sync":
+        return call_bridge("POST", "/api/cloud", args, port=port, timeout=35.0)
 
     return {"ok": False, "error": f"Unknown tool: {name}"}
 

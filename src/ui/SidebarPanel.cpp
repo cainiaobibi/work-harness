@@ -191,6 +191,47 @@ SidebarPanel::SidebarPanel(QWidget* parent) : QWidget(parent) {
     scroll->setWidget(treeBody_);
     root->addWidget(scroll, 1);
 
+    // 5. Sticky Bottom Cloud Account & Sync Footer Card
+    auto* accWrap = new QWidget(this);
+    accWrap->setStyleSheet("background: transparent;");
+    auto* awl = new QVBoxLayout(accWrap);
+    awl->setContentsMargins(8, 2, 8, 10);
+    awl->setSpacing(6);
+
+    accountDivider_ = new QFrame(accWrap);
+    accountDivider_->setFixedHeight(1);
+    awl->addWidget(accountDivider_);
+
+    accountBtn_ = new QPushButton(accWrap);
+    accountBtn_->setFixedHeight(44);
+    accountBtn_->setCursor(Qt::PointingHandCursor);
+    accountBtn_->setToolTip("登录账号或管理云端同步（零密钥上云）");
+    connect(accountBtn_, &QPushButton::clicked, this, &SidebarPanel::openCloudAccountRequested);
+
+    auto* abl = new QHBoxLayout(accountBtn_);
+    abl->setContentsMargins(8, 5, 8, 5);
+    abl->setSpacing(8);
+
+    accountAvatarLbl_ = new QLabel("云", accountBtn_);
+    accountAvatarLbl_->setFixedSize(28, 28);
+    accountAvatarLbl_->setAlignment(Qt::AlignCenter);
+    accountAvatarLbl_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    abl->addWidget(accountAvatarLbl_);
+
+    auto* txtCol = new QVBoxLayout();
+    txtCol->setContentsMargins(0, 0, 0, 0);
+    txtCol->setSpacing(1);
+    accountNameLbl_ = new QLabel("登录 / 云同步", accountBtn_);
+    accountNameLbl_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    accountSubLbl_ = new QLabel("备份智能体、工具与配置", accountBtn_);
+    accountSubLbl_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    txtCol->addWidget(accountNameLbl_);
+    txtCol->addWidget(accountSubLbl_);
+    abl->addLayout(txtCol, 1);
+
+    awl->addWidget(accountBtn_);
+    root->addWidget(accWrap);
+
     applyThemeStyles();
 }
 
@@ -231,6 +272,23 @@ void SidebarPanel::setBridgeStatus(bool listening, int port) {
 
 void SidebarPanel::setActiveNavPage(const QString& page) {
     activeNavPage_ = page;
+    applyThemeStyles();
+}
+
+void SidebarPanel::setCloudAccountSummary(bool loggedIn, const QString& displayName, const QString& subtitle) {
+    cloudLoggedIn_ = loggedIn;
+    cloudName_ = displayName;
+    cloudSub_ = subtitle;
+    if (accountNameLbl_) {
+        accountNameLbl_->setText(loggedIn ? (displayName.isEmpty() ? QString("已登录") : displayName) : QString("登录 / 云同步"));
+    }
+    if (accountSubLbl_) {
+        accountSubLbl_->setText(subtitle.isEmpty() ? (loggedIn ? QString("点击管理云端同步") : QString("备份智能体、工具与配置")) : subtitle);
+    }
+    if (accountAvatarLbl_) {
+        const QString ch = loggedIn ? (displayName.trimmed().isEmpty() ? QString("U") : displayName.trimmed().left(1).toUpper()) : QString("云");
+        accountAvatarLbl_->setText(ch);
+    }
     applyThemeStyles();
 }
 
@@ -284,6 +342,28 @@ void SidebarPanel::applyThemeStyles() {
     engineBtn_->setStyleSheet(navQss);
 
     projectsHdrLbl_->setStyleSheet(QString("font-size:11px; font-weight:600; color:%1;").arg(th.inkMuted.name()));
+
+    if (accountDivider_) {
+        accountDivider_->setStyleSheet(QString("background:%1; border:none;").arg(th.border.name()));
+    }
+    if (accountBtn_) {
+        accountBtn_->setStyleSheet(QString(
+            "QPushButton { background:transparent; border:none; border-radius:8px; padding:0; }"
+            "QPushButton:hover { background:%1; }"
+        ).arg(th.surfaceHover.name()));
+    }
+    if (accountAvatarLbl_) {
+        accountAvatarLbl_->setStyleSheet(QString(
+            "background:%1; color:%2; border:none; border-radius:14px; font-size:12px; font-weight:700;"
+        ).arg(cloudLoggedIn_ ? th.primaryBtnBg.name() : th.surfaceHover.name(),
+              cloudLoggedIn_ ? th.primaryBtnFg.name() : th.inkSecondary.name()));
+    }
+    if (accountNameLbl_) {
+        accountNameLbl_->setStyleSheet(QString("font-size:12px; font-weight:600; color:%1; background:transparent;").arg(th.inkPrimary.name()));
+    }
+    if (accountSubLbl_) {
+        accountSubLbl_->setStyleSheet(QString("font-size:10.5px; color:%1; background:transparent;").arg(th.inkMuted.name()));
+    }
 }
 
 void SidebarPanel::rebuildProjectTree() {

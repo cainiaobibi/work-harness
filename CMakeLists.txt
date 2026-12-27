@@ -32,6 +32,8 @@ set(CORE_SOURCES
     src/core/McpClient.cpp
     src/core/ExtensionInstaller.h
     src/core/ExtensionInstaller.cpp
+    src/core/CloudSync.h
+    src/core/CloudSync.cpp
     src/core/ComputerUse.h
     src/core/ComputerUse.cpp
     src/core/ContextEngine.h

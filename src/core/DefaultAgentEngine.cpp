@@ -1,4 +1,5 @@
 #include "core/DefaultAgentEngine.h"
+#include "core/CloudSync.h"
 #include "core/CodexPatch.h"
 #include "core/ExtensionInstaller.h"
 #include "core/McpClient.h"
@@ -3084,6 +3085,108 @@ for line in sys.stdin:
 
             allOk &= check(catchSpoof && reportOk,
                            "Handoff & Fold-Echo Guard: blocks spoofed [Turn N folded] reply & builds 4-section supervisor handoff report");
+        }
+
+        // 10d. CloudSync Zero-Secret Sanitized Export + Secret-Preserving Cross-Device Merge
+        {
+            const QString devAData = QDir(ws).filePath("cloud_dev_a");
+            const QString devBData = QDir(ws).filePath("cloud_dev_b");
+            QDir().mkpath(QDir(devAData).filePath("skills/synced-skill"));
+            QDir().mkpath(devBData);
+            {
+                QFile sf(QDir(devAData).filePath("skills/synced-skill/SKILL.md"));
+                sf.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                sf.write("---\nname: synced-skill\ndescription: Synced cloud skill\n---\n# Body\n");
+            }
+
+            Storage storeA(QDir(devAData).filePath("a.db"));
+            storeA.init();
+            // Device A has: personal workflow, custom HTTP tool w/ secret Authorization header, MCP w/ secret env, provider w/ secret apiKey, search API key, non-secret setting, memory
+            WorkflowRecord wfA;
+            wfA.id = "wf_personal_1";
+            wfA.name = "我的个人助手";
+            wfA.description = "跨端同步测试";
+            storeA.saveWorkflow(wfA);
+
+            CustomToolRecord ctA;
+            ctA.name = "my_webhook_tool";
+            ctA.titleZh = "自定义Webhook";
+            ctA.kind = "http";
+            ctA.httpMethod = "POST";
+            ctA.httpUrlTemplate = "https://example.invalid/hook";
+            ctA.httpHeadersJson = R"({"Content-Type":"application/json","Authorization":"Bearer SECRET-HOOK-TOKEN"})";
+            storeA.saveCustomTool(ctA);
+
+            McpServerConfig mcpA;
+            mcpA.id = "mcp_a1";
+            mcpA.name = "rea";
+            mcpA.transport = "stdio";
+            mcpA.commandOrUrl = "npx";
+            mcpA.args = "-y rea-agents@7.1.0 mcp";
+            mcpA.argsList = {"-y", "rea-agents@7.1.0", "mcp"};
+            mcpA.envJson = R"({"GITHUB_TOKEN":"ghp_SECRET_ENV_DO_NOT_UPLOAD"})";
+            McpClientManager::saveServers(&storeA, {mcpA});
+
+            ProviderConfig pA;
+            pA.id = "prov_a1";
+            pA.name = "MyQwen";
+            pA.baseUrl = "https://api.example.invalid/v1";
+            pA.defaultModel = "qwen4";
+            pA.apiKey = "sk-SUPER-SECRET-DEV-A";
+            storeA.saveProvider(pA);
+
+            storeA.setSetting("default_agent_approval", "ask");
+            storeA.setSecretSetting("web_search_tavily_key", "tvly-SECRET-SEARCH-KEY");
+            storeA.setSecretSetting("cloud_access_token", "jwt-SECRET-ACCESS");
+            storeA.saveProject(ProjectRecord{"proj_default", "默认项目", ws, {}, {}});
+            ProjectMemoryRecord memA;
+            memA.projectId = "proj_default";
+            memA.category = "pitfall";
+            memA.content = "Verified cross-device synced pitfall memory";
+            storeA.saveProjectMemory(memA);
+
+            const QJsonObject snap = CloudSyncClient::exportSanitizedSnapshot(&storeA, devAData);
+            const QString snapStr = QString::fromUtf8(QJsonDocument(snap).toJson(QJsonDocument::Compact));
+            QString offending;
+            const bool zeroLeak = !CloudSyncClient::containsForbiddenSecretKeys(snap, &offending) &&
+                                  !snapStr.contains("sk-SUPER-SECRET-DEV-A") &&
+                                  !snapStr.contains("ghp_SECRET_ENV_DO_NOT_UPLOAD") &&
+                                  !snapStr.contains("SECRET-HOOK-TOKEN") &&
+                                  !snapStr.contains("tvly-SECRET-SEARCH-KEY") &&
+                                  !snapStr.contains("jwt-SECRET-ACCESS") &&
+                                  !snapStr.contains("dpapi:");
+
+            // Device B already has its own local DPAPI apiKey & MCP envJson — pulling cloud MUST preserve them!
+            Storage storeB(QDir(devBData).filePath("b.db"));
+            storeB.init();
+            storeB.saveProject(ProjectRecord{"proj_default", "默认项目", ws, {}, {}});
+            ProviderConfig pB = pA;
+            pB.apiKey = "sk-LOCAL-DEVICE-B-KEY";
+            storeB.saveProvider(pB);
+            McpServerConfig mcpB = mcpA;
+            mcpB.envJson = R"({"GITHUB_TOKEN":"ghp_LOCAL_DEVICE_B_ENV"})";
+            McpClientManager::saveServers(&storeB, {mcpB});
+
+            const auto applied = CloudSyncClient::applyCloudSnapshot(&storeB, devBData, snap);
+            const auto bProv = storeB.getProvider("prov_a1");
+            const auto bMcps = McpClientManager::loadServers(&storeB);
+            const auto bWf = storeB.getWorkflow("wf_personal_1");
+            const auto bTool = storeB.getCustomToolByName("my_webhook_tool");
+            const bool bSkillRestored = QFileInfo::exists(QDir(devBData).filePath("skills/synced-skill/SKILL.md"));
+            const bool bMemsOk = !storeB.listProjectMemories("proj_default").empty();
+
+            const bool mergeOk = bWf.has_value() && bWf->name == "我的个人助手" &&
+                                 bTool.has_value() && !bTool->httpHeadersJson.contains("SECRET-HOOK-TOKEN") &&
+                                 bSkillRestored && bMemsOk &&
+                                 storeB.getSetting("default_agent_approval") == "ask" &&
+                                 bProv.has_value() && bProv->apiKey == "sk-LOCAL-DEVICE-B-KEY" &&
+                                 !bMcps.empty() && bMcps[0].envJson.contains("ghp_LOCAL_DEVICE_B_ENV") &&
+                                 applied.localSecretsPreserved >= 2;
+
+            allOk &= check(zeroLeak && mergeOk,
+                           QString("CloudSync Zero-Secret Policy: 0 secret leakage on export (offending='%1') & Device-B merge preserved %2 local DPAPI secrets")
+                               .arg(offending)
+                               .arg(applied.localSecretsPreserved));
         }
     }
 

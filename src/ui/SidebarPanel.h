@@ -27,6 +27,7 @@ public:
                  const QString& activeThreadId);
     void setBridgeStatus(bool listening, int port);
     void setActiveNavPage(const QString& page); // "chat" | "agents" | "tools"
+    void setCloudAccountSummary(bool loggedIn, const QString& displayName, const QString& subtitle);
 
     // Expose top bar rect for Win32 HTCAPTION dragging
     QWidget* topChromeWidget() const { return topBar_; }
@@ -40,6 +41,7 @@ signals:
     void workflowsMenuRequested(QWidget* anchorBtn);
     void openToolLibraryRequested();
     void openEngineDialogRequested();
+    void openCloudAccountRequested();
     void threadSelected(const QString& threadId);
     void threadRenameRequested(const QString& threadId);
     void threadDeleteRequested(const QString& threadId);
@@ -76,6 +78,15 @@ private:
     QPushButton* addProjectBtn_ = nullptr;
     QWidget* treeBody_ = nullptr;
     QVBoxLayout* treeLay_ = nullptr;
+
+    QFrame* accountDivider_ = nullptr;
+    QPushButton* accountBtn_ = nullptr;
+    QLabel* accountAvatarLbl_ = nullptr;
+    QLabel* accountNameLbl_ = nullptr;
+    QLabel* accountSubLbl_ = nullptr;
+    bool cloudLoggedIn_ = false;
+    QString cloudName_;
+    QString cloudSub_;
 };
 
 } // namespace af

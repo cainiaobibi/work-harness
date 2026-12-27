@@ -127,6 +127,38 @@ MainWindow::MainWindow(const QString& dataDir, QWidget* parent)
     wireAllSignals();
     wireLocalBridge();
 
+    cloudSync_ = new CloudSyncClient(storage_.get(), dataDir_, this);
+    autoSyncTimer_ = new QTimer(this);
+    autoSyncTimer_->setSingleShot(true);
+    autoSyncTimer_->setInterval(4500);
+    connect(autoSyncTimer_, &QTimer::timeout, this, [this]() {
+        if (!cloudSync_) return;
+        const auto st = cloudSync_->accountState();
+        if (!st.loggedIn || !st.autoSync) return;
+        cloudSync_->syncNow("smart", [](CloudSyncResult) {});
+    });
+    auto updateSidebarCloud = [this](const CloudAccountState& st) {
+        if (!sidebar_) return;
+        const QString sub = st.loggedIn
+                                ? (st.lastRevision > 0
+                                       ? QString("云端 v%1 · 已同步").arg(st.lastRevision)
+                                       : QString("@%1 · 点击同步").arg(st.username))
+                                : QString("备份智能体、工具与配置");
+        sidebar_->setCloudAccountSummary(st.loggedIn, st.displayName.isEmpty() ? st.username : st.displayName, sub);
+    };
+    connect(cloudSync_, &CloudSyncClient::accountStateChanged, this, updateSidebarCloud);
+    connect(cloudSync_, &CloudSyncClient::syncCompleted, this, [this](const CloudSyncResult& r) {
+        if (r.ok) applyCloudPulledStateToUi();
+    });
+    updateSidebarCloud(cloudSync_->accountState());
+    if (cloudSync_->accountState().loggedIn && cloudSync_->accountState().autoSync) {
+        QTimer::singleShot(2500, this, [this]() {
+            if (cloudSync_ && cloudSync_->accountState().loggedIn && cloudSync_->accountState().autoSync) {
+                cloudSync_->syncNow("smart", [](CloudSyncResult) {});
+            }
+        });
+    }
+
     const bool savedDark = storage_->getSetting("dark_mode", "1") != "0";
     setDarkMode(savedDark);
     workbench_->inspector()->setProviders(storage_->listProviders());
@@ -901,6 +933,7 @@ void MainWindow::saveDefaultAgentSettings() {
     QStringList dis(disabledTools_.begin(), disabledTools_.end());
     dis.sort();
     storage_->setSetting("default_agent_disabled_tools", dis.join(','));
+    scheduleCloudAutoSync();
 }
 
 void MainWindow::showToolsStatusCard() {
@@ -1666,6 +1699,13 @@ void MainWindow::showSettingsMenu(QWidget* anchor) {
     CleanMenu menu(theme_, this);
     menu.setMinCardWidth(214);
 
+    QAction* cloudAct = menu.addAction(renderVectorIcon(IconId::Globe, theme_.inkPrimary, 14),
+                                       (cloudSync_ && cloudSync_->accountState().loggedIn)
+                                           ? QString("云端账号与同步（%1）…").arg(cloudSync_->accountState().username)
+                                           : QString("登录 / 云端同步…"));
+    connect(cloudAct, &QAction::triggered, this, &MainWindow::openCloudAccountDialog);
+    menu.addSeparator();
+
     const auto provCount = storage_->listProviders().size();
     QAction* provAct = menu.addAction(provCount > 0 ? QString("大模型 API 配置 (%1)…").arg(provCount) : QString("大模型 API 配置…"));
     connect(provAct, &QAction::triggered, this, [this]() {
@@ -2053,6 +2093,7 @@ void MainWindow::wireAllSignals() {
     });
     connect(sidebar_, &SidebarPanel::openToolLibraryRequested, this, &MainWindow::openToolLibrary);
     connect(sidebar_, &SidebarPanel::openEngineDialogRequested, this, &MainWindow::openAiEngineDialog);
+    connect(sidebar_, &SidebarPanel::openCloudAccountRequested, this, &MainWindow::openCloudAccountDialog);
     connect(sidebar_, &SidebarPanel::threadSelected, this, [this](const QString& tid) {
         setAgentStoreOpen(false);
         if (tid != activeThread_.id) loadThread(tid);
@@ -2333,6 +2374,7 @@ void MainWindow::wireAllSignals() {
     connect(toolLibrary_, &ToolLibraryPage::libraryPolicyChanged, this, [this]() {
         reloadDisabledToolsFromLibrary();
         syncSummaries();
+        scheduleCloudAutoSync();
     });
     connect(toolLibrary_, &ToolLibraryPage::globalApprovalPolicyChanged, this, [this](const QString& policy) {
         toolApprovalPolicy_ = policy;
@@ -4038,6 +4080,106 @@ void MainWindow::wireLocalBridge() {
             return;
         }
 
+        // 15. Cloud Account Auth & Zero-Secret Sync Control Plane
+        if (method == "POST" && path == "/api/cloud") {
+            const QString act = body.value("action").toString("status").trimmed().toLower();
+            if (!cloudSync_) { respond(500, {{"ok", false}, {"error", "CloudSyncClient not initialized"}}); return; }
+            if (act == "status") {
+                const auto st = cloudSync_->accountState();
+                const QJsonObject snap = CloudSyncClient::exportSanitizedSnapshot(storage_.get(), dataDir_);
+                respond(200, {
+                    {"ok", true},
+                    {"serverUrl", st.serverUrl},
+                    {"loggedIn", st.loggedIn},
+                    {"userId", st.userId},
+                    {"username", st.username},
+                    {"email", st.email},
+                    {"displayName", st.displayName},
+                    {"lastRevision", st.lastRevision},
+                    {"lastSyncAt", st.lastSyncAt},
+                    {"autoSync", st.autoSync},
+                    {"zeroSecretPolicy", true},
+                    {"localCounts", QJsonObject{
+                        {"workflows", snap.value("workflows").toArray().size()},
+                        {"blueprints", snap.value("blueprints").toArray().size()},
+                        {"customTools", snap.value("customTools").toArray().size()},
+                        {"mcpServers", snap.value("mcpServers").toArray().size()},
+                        {"skills", snap.value("skills").toArray().size()},
+                        {"providers", snap.value("providers").toArray().size()},
+                        {"settings", snap.value("settings").toObject().size()},
+                        {"projectMemories", snap.value("projectMemories").toArray().size()}
+                    }}
+                });
+                return;
+            }
+            if (act == "health") {
+                const QString u = body.value("serverUrl").toString();
+                cloudSync_->checkHealth(u, [respond](bool ok, const QString& info) {
+                    respond(ok ? 200 : 502, {{"ok", ok}, {"info", info}});
+                });
+                return;
+            }
+            if (act == "register") {
+                cloudSync_->registerAccount(
+                    body.value("serverUrl").toString(),
+                    body.value("username").toString(),
+                    body.value("email").toString(),
+                    body.value("password").toString(),
+                    body.value("displayName").toString(),
+                    [respond](CloudAuthResult r) {
+                        respond(r.ok ? 200 : 400, {
+                            {"ok", r.ok}, {"error", r.error},
+                            {"username", r.account.username}, {"displayName", r.account.displayName}
+                        });
+                    });
+                return;
+            }
+            if (act == "login") {
+                cloudSync_->login(
+                    body.value("serverUrl").toString(),
+                    body.value("account").toString(body.value("username").toString()),
+                    body.value("password").toString(),
+                    [respond](CloudAuthResult r) {
+                        respond(r.ok ? 200 : 401, {
+                            {"ok", r.ok}, {"error", r.error},
+                            {"username", r.account.username}, {"displayName", r.account.displayName},
+                            {"serverRevision", r.serverRevision}, {"serverHasData", r.serverHasData}
+                        });
+                    });
+                return;
+            }
+            if (act == "logout") {
+                cloudSync_->logout([respond](bool ok) { respond(200, {{"ok", ok}}); });
+                return;
+            }
+            if (act == "sync") {
+                const QString mode = body.value("mode").toString("smart");
+                const bool force = body.value("force").toBool(false);
+                cloudSync_->syncNow(mode, [respond](CloudSyncResult r) {
+                    respond(r.ok ? 200 : 400, {
+                        {"ok", r.ok}, {"mode", r.mode}, {"error", r.error},
+                        {"revision", r.revision}, {"updatedAt", r.updatedAt},
+                        {"strippedSecretCount", r.strippedSecretCount},
+                        {"pulled", QJsonObject{
+                            {"workflowsMerged", r.pulled.workflowsMerged},
+                            {"blueprintsMerged", r.pulled.blueprintsMerged},
+                            {"customToolsMerged", r.pulled.customToolsMerged},
+                            {"mcpServersMerged", r.pulled.mcpServersMerged},
+                            {"skillsRestored", r.pulled.skillsRestored},
+                            {"providersMerged", r.pulled.providersMerged},
+                            {"settingsApplied", r.pulled.settingsApplied},
+                            {"memoriesMerged", r.pulled.memoriesMerged},
+                            {"localSecretsPreserved", r.pulled.localSecretsPreserved}
+                        }},
+                        {"cloudCounts", r.cloudCounts}
+                    });
+                }, force);
+                return;
+            }
+            respond(400, {{"ok", false}, {"error", "action must be status|health|register|login|logout|sync"}});
+            return;
+        }
+
         respond(404, {
             {"ok", false},
             {"error", QString("Unknown endpoint: %1 %2").arg(method, path)},
@@ -4051,7 +4193,8 @@ void MainWindow::wireLocalBridge() {
                 "POST /api/memories", "GET/POST /api/workflows", "GET /api/workflow",
                 "POST /api/workflow/apply", "GET /api/audit", "POST /api/audit/autofix",
                 "GET /api/runs", "GET /api/runs/latest", "POST /api/workflow/run",
-                "GET/POST /api/tools", "POST /api/mcp-servers", "GET/POST /api/providers"
+                "GET/POST /api/tools", "POST /api/mcp-servers", "GET/POST /api/providers",
+                "POST /api/cloud"
             }}
         });
     });
@@ -4080,6 +4223,51 @@ void MainWindow::openAiEngineDialog() {
         restartLocalBridge();
         syncSummaries();
     }
+}
+
+void MainWindow::openCloudAccountDialog() {
+    if (!cloudSync_) return;
+    CloudAccountDialog dlg(theme_, storage_.get(), dataDir_, cloudSync_, this);
+    dlg.exec();
+    if (dlg.syncedOrChanged()) {
+        applyCloudPulledStateToUi();
+    }
+}
+
+void MainWindow::applyCloudPulledStateToUi() {
+    if (!storage_) return;
+    aiConfig_ = AiArchitectConfig::load(*storage_);
+    toolApprovalPolicy_ = storage_->getSetting("default_agent_approval", toolApprovalPolicy_);
+    contextWindowTokens_ = qBound(8192, storage_->getSetting("default_agent_context_window", QString::number(contextWindowTokens_)).toInt(), 1000000);
+    maxToolRounds_ = qBound(0, storage_->getSetting("default_agent_max_rounds", QString::number(maxToolRounds_)).toInt(), 10000);
+    enableSupervisor_ = (storage_->getSetting("default_agent_supervisor", enableSupervisor_ ? "1" : "0") != "0");
+    supervisorProviderId_ = storage_->getSetting("default_agent_supervisor_provider", supervisorProviderId_).trimmed();
+    supervisorModelOverride_ = storage_->getSetting("default_agent_supervisor_model", supervisorModelOverride_).trimmed();
+    reloadDisabledToolsFromLibrary();
+
+    const bool wantDark = (storage_->getSetting("dark_mode", theme_.dark ? "1" : "0") != "0");
+    if (wantDark != theme_.dark) {
+        setDarkMode(wantDark);
+    }
+    if (workbench_ && workbench_->inspector()) {
+        workbench_->inspector()->setProviders(storage_->listProviders());
+    }
+    if (toolLibrary_) {
+        toolLibrary_->setGlobalApprovalPolicy(toolApprovalPolicy_);
+        toolLibrary_->refreshLibrary();
+    }
+    if (agentStore_ && agentStore_->isVisible()) {
+        agentStore_->refreshStore(activeThread_.workflowId);
+    }
+    refreshSidebar();
+    syncSummaries();
+}
+
+void MainWindow::scheduleCloudAutoSync() {
+    if (!cloudSync_ || !autoSyncTimer_) return;
+    const auto st = cloudSync_->accountState();
+    if (!st.loggedIn || !st.autoSync) return;
+    autoSyncTimer_->start();
 }
 
 void MainWindow::openAgentLibrary() {

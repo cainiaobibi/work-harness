@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/AiArchitect.h"
+#include "core/CloudSync.h"
 #include "core/DefaultAgentEngine.h"
 #include "core/ExecutionEngine.h"
 #include "core/LlmClient.h"
@@ -62,6 +63,9 @@ private:
     void wireLocalBridge();
     void restartLocalBridge();
     void openAiEngineDialog();
+    void openCloudAccountDialog();
+    void applyCloudPulledStateToUi();
+    void scheduleCloudAutoSync();
     void openAgentLibrary();
     void setAgentStoreOpen(bool open);
     void openToolLibrary();
@@ -126,6 +130,8 @@ private:
     ExecutionEngine* engine_ = nullptr;
     AiArchitect* architect_ = nullptr;
     LocalBridgeServer* bridge_ = nullptr;
+    CloudSyncClient* cloudSync_ = nullptr;
+    QTimer* autoSyncTimer_ = nullptr;
     AiArchitectConfig aiConfig_;
     QString toolApprovalPolicy_ = "auto"; // "auto" | "ask" | "readonly"
     int contextWindowTokens_ = 56000;

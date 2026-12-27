@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/AiArchitect.h"
+#include "core/CloudSync.h"
 #include "core/ExtensionInstaller.h"
 #include "core/LlmClient.h"
 #include "core/Models.h"
@@ -17,6 +18,7 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTabWidget>
+#include <QVBoxLayout>
 
 namespace af {
 
@@ -214,6 +216,32 @@ private:
     QListWidget* previewList_ = nullptr;
     QCheckBox* autoSyncChk_ = nullptr;
     QPushButton* installBtn_ = nullptr;
+};
+
+// Cloud Account Login / Registration & Zero-Secret Sync Dashboard
+class CloudAccountDialog : public QDialog {
+    Q_OBJECT
+public:
+    CloudAccountDialog(const ThemePalette& theme,
+                       Storage* storage,
+                       const QString& dataDir,
+                       CloudSyncClient* cloudClient,
+                       QWidget* parent = nullptr);
+
+    bool syncedOrChanged() const { return syncedOrChanged_; }
+
+private:
+    void rebuildUi();
+    QWidget* buildAuthView();
+    QWidget* buildDashboardView();
+
+    ThemePalette theme_;
+    Storage* storage_ = nullptr;
+    QString dataDir_;
+    CloudSyncClient* cloud_ = nullptr;
+    QVBoxLayout* rootLay_ = nullptr;
+    QWidget* bodyHost_ = nullptr;
+    bool syncedOrChanged_ = false;
 };
 
 // Native C++20 Codex-Monochrome Agent Library Manager:
