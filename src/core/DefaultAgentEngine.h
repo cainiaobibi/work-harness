@@ -120,6 +120,7 @@ public:
 
     // Pure deterministic helpers (unit-tested in runSelfTest!)
     static bool isSoftFailureOutput(const QString& output);
+    static bool looksLikeInternalArtifactEcho(const QString& text);
     static bool detectStagnationSignal(const std::vector<StepRecord>& steps, QString& reasonOut);
     static SupervisorVerdict parseSupervisorVerdict(const QString& rawText);
     static QString detectShellToolMisuseHint(const QString& cmd,
@@ -153,6 +154,14 @@ private:
     void executeCurrentToolCall(bool fromGate = false);
     void executeIsolatedSubagent(const ToolCallRequest& call);
     void recordToolResultAndAdvance(const ToolCallRequest& call, const ToolExecResult& result, const QString& statusTag);
+    QString buildStructuredHandoffReport(const QString& headline,
+                                         const QString& stopReason,
+                                         const QString& userNote = {}) const;
+    void generateHandoffAndFinishAsync(const QString& headline,
+                                       const QString& stopReason,
+                                       const QString& finishStatus,
+                                       bool okFlag,
+                                       const QString& userNote = {});
     void finishRun(bool ok, const QString& status, const QString& finalText, const QString& error);
 
     LlmClient* llmClient_ = nullptr; // non-owning
@@ -195,6 +204,11 @@ private:
     int totalTokensOut_ = 0;
     QString lastModelUsed_;
     QString lastAssistantText_;
+    SupervisorVerdict lastSupervisorVerdict_;
+    QString lastSupervisorTrigger_;
+    QString lastAskUserQuestion_;
+    QString lastAskUserReason_;
+    QStringList lastAskUserOptions_;
     ContextTelemetry lastTelemetry_;
 };
 

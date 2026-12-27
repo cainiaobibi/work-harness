@@ -223,6 +223,11 @@ void DefaultAgentEngine::startTurn(const DefaultAgentTurnConfig& config,
     totalTokensOut_ = 0;
     lastModelUsed_.clear();
     lastAssistantText_.clear();
+    lastSupervisorVerdict_ = SupervisorVerdict{};
+    lastSupervisorTrigger_.clear();
+    lastAskUserQuestion_.clear();
+    lastAskUserReason_.clear();
+    lastAskUserOptions_.clear();
     toolSteps_.clear();
     pendingToolCalls_.clear();
     pendingToolIdx_ = 0;
@@ -360,6 +365,23 @@ bool DefaultAgentEngine::isSoftFailureOutput(const QString& output) {
         R"((FullyQualifiedErrorId\s*:|CategoryInfo\s*:|Access is denied|拒绝访问|UnauthorizedAccess|PermissionDenied|Generic failure|常规故障|ReturnValue\s*:\s*[1-9]\d*|unknown option|unrecognized option|FAILED\s*\(|is not recognized as the name of a cmdlet|无法将.+项识别为|CommandNotFoundException|Command timed out|waiting for any device|\[Harness Notice\]: PowerShell returned exit_code 0))",
         QRegularExpression::CaseInsensitiveOption);
     return kSoftFailRe.match(output).hasMatch();
+}
+
+bool DefaultAgentEngine::looksLikeInternalArtifactEcho(const QString& text) {
+    const QString t = text.trimmed();
+    if (t.isEmpty()) return true;
+    static const QRegularExpression kFoldHeaderRe(R"(^\[Turn\s+\d+\s+folded\])", QRegularExpression::CaseInsensitiveOption);
+    if (kFoldHeaderRe.match(t).hasMatch()) return true;
+    static const QRegularExpression kFoldBodyRe(
+        R"((auto-folded\s+bulky\s+turn|Original\s+assistant\s+text,\s*tool\s+calls\s*&\s*results\s+hidden|restore\s+losslessly\s+with\w*\s+.*unfold_turn\s*\(\d+\)))",
+        QRegularExpression::CaseInsensitiveOption);
+    if (kFoldBodyRe.match(t).hasMatch()) {
+        QString stripped = t;
+        stripped.remove(QRegularExpression(R"(\[Turn\s+\d+\s+folded\][^\n]*)", QRegularExpression::CaseInsensitiveOption));
+        stripped.remove(QRegularExpression(R"(\[Original\s+assistant\s+text[^\]]*\])", QRegularExpression::CaseInsensitiveOption));
+        if (stripped.trimmed().size() < 80) return true;
+    }
+    return false;
 }
 
 bool DefaultAgentEngine::detectStagnationSignal(const std::vector<StepRecord>& steps, QString& reasonOut) {
@@ -847,6 +869,8 @@ void DefaultAgentEngine::requestNextModelTurn() {
                 }
 
                 // Pause cleanly and hand control to the user (`ask_user` or `abort_spin`)
+                lastSupervisorVerdict_ = v;
+                lastSupervisorTrigger_ = triggerDesc;
                 waitingApproval_ = true;
                 waitingSupervisorGate_ = true;
                 const bool isAsk = (v.verdict == "ask_user");
@@ -1068,12 +1092,32 @@ void DefaultAgentEngine::requestNextModelTurn() {
                 }
             }
 
-            if (!cleanedAssistant.trimmed().isEmpty()) {
+            if (!cleanedAssistant.trimmed().isEmpty() && !looksLikeInternalArtifactEcho(cleanedAssistant)) {
                 lastAssistantText_ = cleanedAssistant.trimmed();
             }
 
             if (resp.toolCalls.empty()) {
-                const QString finalOut = cleanedAssistant.trimmed().isEmpty() ? lastAssistantText_ : cleanedAssistant.trimmed();
+                const bool echoedArtifact = looksLikeInternalArtifactEcho(cleanedAssistant);
+                const QString finalOut = echoedArtifact ? lastAssistantText_ : cleanedAssistant.trimmed();
+                if (echoedArtifact || finalOut.isEmpty()) {
+                    if (config_.subagentDepth == 0) {
+                        emit nodeLogAppended("da_brain", "主模型推理",
+                                             "检测到主模型未产出有效总结（空回复或回显了内部折叠标记），正在自动生成结构化任务进展交接报告…",
+                                             false);
+                        generateHandoffAndFinishAsync(
+                            "本轮任务阶段总结（自动整理）",
+                            echoedArtifact
+                                ? QString("主模型在收尾时误复读了内部上下文折叠标记，系统已自动拦截并为你整理真实任务进展与卡点。")
+                                : QString("主模型结束工具调用但未输出文字答复，系统已为你自动整理当前任务进展。"),
+                            "completed",
+                            true);
+                        return;
+                    }
+                    finishRun(true, "completed",
+                              buildStructuredHandoffReport("探索阶段总结", "子智能体结束调用，已汇总当前线索。"),
+                              {});
+                    return;
+                }
                 if (config_.subagentDepth == 0) {
                     emit nodeLogAppended("da_brain", "主模型推理",
                                          QString("推理决策完成：无需继续调工具，准备交付终稿（%1 字 · in %2 / out %3）")
@@ -1162,6 +1206,9 @@ void DefaultAgentEngine::processNextPendingToolCall() {
             const QString s = ov.toString().trimmed();
             if (!s.isEmpty()) opts << s;
         }
+        lastAskUserQuestion_ = question;
+        lastAskUserReason_ = reason;
+        lastAskUserOptions_ = opts;
         waitingApproval_ = true;
         waitingAskUser_ = true;
         emit statusUpdated(QString("等待你的回复：%1").arg(question.left(60)));
@@ -1287,12 +1334,12 @@ void DefaultAgentEngine::submitApproval(bool approved, const QString& feedback) 
     if (waitingAskUser_) {
         waitingAskUser_ = false;
         if (!approved) {
-            const QString msg = feedback.trimmed().isEmpty()
-                                    ? (lastAssistantText_.isEmpty()
-                                           ? QString("你已结束本轮等待（共执行 %1 次工具调用）。").arg(toolSteps_.size())
-                                           : lastAssistantText_)
-                                    : feedback.trimmed();
-            finishRun(true, "completed", msg, {});
+            const QString reason = lastAskUserReason_.isEmpty()
+                                       ? (lastAskUserQuestion_.isEmpty()
+                                              ? QString("用户在人工协同提问节点选择结束本轮。")
+                                              : QString("智能体等待你的确认（%1），你已选择结束本轮。").arg(lastAskUserQuestion_.left(120)))
+                                       : lastAskUserReason_;
+            generateHandoffAndFinishAsync("已结束本轮等待 · 任务进展交接", reason, "completed", true, feedback.trimmed());
             return;
         }
         if (pendingToolIdx_ >= pendingToolCalls_.size()) {
@@ -1323,12 +1370,12 @@ void DefaultAgentEngine::submitApproval(bool approved, const QString& feedback) 
     if (waitingSupervisorGate_) {
         waitingSupervisorGate_ = false;
         if (!approved) {
-            const QString msg = feedback.trimmed().isEmpty()
-                                    ? (lastAssistantText_.isEmpty()
-                                           ? QString("旁侧监工已终止疑似空转循环（共执行 %1 轮 / %2 次工具调用）。").arg(roundCount_).arg(toolSteps_.size())
-                                           : lastAssistantText_)
-                                    : feedback.trimmed();
-            finishRun(true, "completed", msg, {});
+            const QString supReason = !lastSupervisorVerdict_.diagnosis.trimmed().isEmpty()
+                                          ? lastSupervisorVerdict_.diagnosis.trimmed()
+                                          : (!lastSupervisorTrigger_.trimmed().isEmpty()
+                                                 ? lastSupervisorTrigger_.trimmed()
+                                                 : QString("旁侧监工检测到疑似空转或受阻循环，已由用户确认停止并总结。"));
+            generateHandoffAndFinishAsync("旁侧监工终止空转 · 任务进展总结", supReason, "completed", true, feedback.trimmed());
             return;
         }
         consecutiveSupervisorSteers_ = 0;
@@ -1350,12 +1397,12 @@ void DefaultAgentEngine::submitApproval(bool approved, const QString& feedback) 
     if (waitingRoundContinue_) {
         waitingRoundContinue_ = false;
         if (!approved) {
-            const QString msg = feedback.trimmed().isEmpty()
-                                    ? (lastAssistantText_.isEmpty()
-                                           ? QString("已在第 %1 轮暂停并结束本轮（共完成 %2 次工具调用）。").arg(roundCount_).arg(toolSteps_.size())
-                                           : lastAssistantText_)
-                                    : feedback.trimmed();
-            finishRun(true, "completed", msg, {});
+            generateHandoffAndFinishAsync(
+                QString("已在第 %1 轮暂停 · 任务进展交接").arg(roundCount_),
+                QString("已达到阶段轮数确认点（%1 轮），用户选择暂不继续执行。").arg(activeRoundLimit_),
+                "completed",
+                true,
+                feedback.trimmed());
             return;
         }
         activeRoundLimit_ += qMax(50, config_.maxToolRounds);
@@ -1737,12 +1784,10 @@ void DefaultAgentEngine::stop() {
             contextEngine_.commitTurnToStorage(currentTurnNo_);
         }
         if (wasRunning) {
-            QString finalOut = lastAssistantText_.trimmed();
-            if (finalOut.isEmpty() && !toolSteps_.empty()) {
-                finalOut = QString("已停止执行（本轮共完成 %1 次工具调用，最后一步：%2）。后续提问将继续保留上述执行上下文。")
-                               .arg(toolSteps_.size())
-                               .arg(toolSteps_.back().nodeLabel);
-            }
+            const QString reason = !lastSupervisorVerdict_.diagnosis.trimmed().isEmpty()
+                                       ? QString("执行已手动中止（最近一次旁侧监工诊断：%1）").arg(lastSupervisorVerdict_.diagnosis.trimmed())
+                                       : QString("用户或外部 MCP 主动停止了当前任务。");
+            const QString finalOut = buildStructuredHandoffReport("任务已停止 · 当前进展交接", reason);
             DefaultAgentFinishedPayload p;
             p.ok = false;
             p.threadId = config_.threadId;
@@ -1759,6 +1804,223 @@ void DefaultAgentEngine::stop() {
     }
 }
 
+QString DefaultAgentEngine::buildStructuredHandoffReport(const QString& headline,
+                                                         const QString& stopReason,
+                                                         const QString& userNote) const {
+    int okSteps = 0;
+    int failSteps = 0;
+    for (const auto& st : toolSteps_) {
+        if (st.status == "failed" || isSoftFailureOutput(st.rawOutput)) ++failSteps;
+        else ++okSteps;
+    }
+    const qint64 elapsedSec = runElapsed_.isValid() ? (runElapsed_.elapsed() / 1000) : 0;
+
+    QStringList findings;
+    QStringList deadends;
+    if (contextEngine_.activeGraphNodeCount() > 0) {
+        const QString gx = contextEngine_.serializeGraphXml();
+        static const QRegularExpression reNode(R"re(<node\s+id="([^"]+)"\s+kind="([^"]+)">([^<]*)</node>)re");
+        auto it = reNode.globalMatch(gx);
+        while (it.hasNext()) {
+            const auto m = it.next();
+            const QString kind = m.captured(2).trimmed().toLower();
+            const QString body = m.captured(3).trimmed();
+            if (body.isEmpty()) continue;
+            if (kind == "deadend") deadends << body;
+            else findings << QString("[%1] %2").arg(kind, body);
+        }
+    }
+
+    QStringList md;
+    md << QString("### %1").arg(headline);
+    md << QString("> 本轮统计：共执行 **%1 轮** · **%2 次工具调用**（成功 %3 / 失败或含报错 %4）· 耗时 **%5s**")
+              .arg(roundCount_)
+              .arg(toolSteps_.size())
+              .arg(okSteps)
+              .arg(failSteps)
+              .arg(elapsedSec);
+
+    md << "\n#### 1. 终止 / 暂停原因";
+    if (!stopReason.trimmed().isEmpty()) {
+        md << QString("- %1").arg(stopReason.trimmed());
+    }
+    if (!lastSupervisorTrigger_.trimmed().isEmpty() &&
+        !stopReason.contains(lastSupervisorTrigger_.trimmed())) {
+        md << QString("- **触发信号**：%1").arg(lastSupervisorTrigger_.trimmed());
+    }
+    if (!userNote.trimmed().isEmpty()) {
+        md << QString("- **你的补充备注**：%1").arg(userNote.trimmed());
+    }
+
+    md << "\n#### 2. 当前任务推进到了哪里";
+    if (!findings.isEmpty()) {
+        const int lim = qMin(8, static_cast<int>(findings.size()));
+        for (int i = 0; i < lim; ++i) {
+            md << QString("- %1").arg(findings[i]);
+        }
+    }
+    if (!lastAssistantText_.trimmed().isEmpty() && !looksLikeInternalArtifactEcho(lastAssistantText_)) {
+        QString excerpt = lastAssistantText_.trimmed();
+        if (excerpt.size() > 600) excerpt = excerpt.left(597) + "…";
+        md << QString("- **智能体最近一次有效说明**：%1").arg(excerpt);
+    }
+    if (!toolSteps_.empty()) {
+        const size_t startIdx = (toolSteps_.size() > 6) ? (toolSteps_.size() - 6) : 0;
+        md << "- **近期关键步骤轨迹**：";
+        for (size_t i = startIdx; i < toolSteps_.size(); ++i) {
+            const auto& st = toolSteps_[i];
+            const bool isFail = (st.status == "failed" || isSoftFailureOutput(st.rawOutput));
+            QString snip = st.rawOutput.simplified();
+            if (snip.size() > 140) snip = snip.left(139) + "…";
+            md << QString("  - %1 `#%2` `%3`%4")
+                      .arg(isFail ? "×" : "✓")
+                      .arg(i + 1)
+                      .arg(st.nodeLabel.left(90))
+                      .arg(snip.isEmpty() ? QString() : QString(" → %1").arg(snip));
+        }
+    } else if (findings.isEmpty() && lastAssistantText_.trimmed().isEmpty()) {
+        md << "- 本轮尚未执行任何工具步骤。";
+    }
+
+    QStringList failedSnips;
+    for (const auto& d : deadends) failedSnips << d;
+    for (auto rit = toolSteps_.rbegin(); rit != toolSteps_.rend() && failedSnips.size() < 6; ++rit) {
+        if (rit->status == "failed" || isSoftFailureOutput(rit->rawOutput)) {
+            QString snip = rit->rawOutput.simplified().left(160);
+            const QString line = QString("`%1`：%2").arg(rit->nodeLabel.left(70), snip.isEmpty() ? QString("执行失败/超时") : snip);
+            if (!failedSnips.contains(line)) failedSnips << line;
+        }
+    }
+    if (!failedSnips.isEmpty()) {
+        md << "\n#### 3. 已发现的卡点与失败路径（避免重复踩坑）";
+        for (const QString& fs : failedSnips) {
+            md << QString("- %1").arg(fs);
+        }
+    }
+
+    md << "\n#### 4. 建议下一步";
+    const QString guide = !lastSupervisorVerdict_.guidance.trimmed().isEmpty()
+                              ? lastSupervisorVerdict_.guidance.trimmed()
+                              : lastAskUserQuestion_.trimmed();
+    const QStringList opts = !lastSupervisorVerdict_.options.isEmpty()
+                                 ? lastSupervisorVerdict_.options
+                                 : lastAskUserOptions_;
+    if (!guide.isEmpty()) {
+        md << QString("- %1").arg(guide);
+    }
+    if (!opts.isEmpty()) {
+        for (int i = 0; i < opts.size(); ++i) {
+            md << QString("  %1. %2").arg(i + 1).arg(opts[i]);
+        }
+    }
+    md << "- 历史上下文与工作图已完整保留，你可以直接在此输入框下达新方向、补充外部操作结果或指定上述任一方案继续推进。";
+
+    return md.join('\n');
+}
+
+void DefaultAgentEngine::generateHandoffAndFinishAsync(const QString& headline,
+                                                       const QString& stopReason,
+                                                       const QString& finishStatus,
+                                                       bool okFlag,
+                                                       const QString& userNote) {
+    const QString fallbackReport = buildStructuredHandoffReport(headline, stopReason, userNote);
+    if (!llmClient_ || config_.subagentDepth > 0) {
+        finishRun(okFlag, finishStatus, fallbackReport, {});
+        return;
+    }
+
+    const ProviderConfig& sumProv = config_.supervisorProvider.has_value() ? *config_.supervisorProvider : config_.provider;
+    const QString sumModel = config_.supervisorProvider.has_value()
+                                 ? config_.supervisorModelOverride
+                                 : (config_.supervisorModelOverride.trimmed().isEmpty() ? config_.modelOverride : config_.supervisorModelOverride);
+
+    emit statusUpdated("正在整理任务终止原因与进展交接报告…");
+    if (config_.subagentDepth == 0) {
+        emit nodeLogAppended("da_out", "终稿交付", "正在汇总终止原因、已验证事实、卡点与下一步建议…", false);
+    }
+
+    QStringList traceLines;
+    const size_t start = (toolSteps_.size() > 12) ? (toolSteps_.size() - 12) : 0;
+    for (size_t i = start; i < toolSteps_.size(); ++i) {
+        const auto& st = toolSteps_[i];
+        const bool isFail = (st.status == "failed" || isSoftFailureOutput(st.rawOutput));
+        traceLines << QString("Step %1 (R%2) [%3] %4 => %5")
+                          .arg(i + 1)
+                          .arg(st.iteration)
+                          .arg(isFail ? "FAIL/ERR" : "OK")
+                          .arg(st.nodeLabel.left(110))
+                          .arg(st.rawOutput.simplified().left(260));
+    }
+
+    const QString sysPrompt = QStringLiteral(
+        "You are writing a clear, concise, structured **Task Handoff & Stop Summary** in Chinese Markdown for the user.\n"
+        "The autonomous agent loop has just paused/stopped. NEVER output internal markers like `[Turn N folded]`.\n"
+        "Write strictly 4 short, information-dense Markdown sections based ONLY on the factual evidence provided:\n"
+        "### 1. 终止原因\n"
+        "(Explain clearly why the loop stopped / what the supervisor detected.)\n"
+        "### 2. 当前已推进到哪里（已验证事实）\n"
+        "(Bullet points of concrete confirmed facts, files/device states discovered, and real milestones reached.)\n"
+        "### 3. 已踩过的坑 / 卡点\n"
+        "(Concrete failed approaches or hard blockers so neither human nor agent wastes time repeating them.)\n"
+        "### 4. 建议下一步\n"
+        "(Actionable concrete options/steps the user can choose or reply with next.)\n"
+        "Be honest, direct, and grounded in exact evidence. Keep total length under 700 Chinese characters.");
+
+    QString userPrompt = QString("Original User Goal:\n%1\n\nStop Headline: %2\nStop Reason / Supervisor Diagnosis:\n%3\n")
+                             .arg(currentUserMessage_.content.left(800), headline, stopReason);
+    if (!lastSupervisorVerdict_.guidance.trimmed().isEmpty()) {
+        userPrompt += QString("\nSupervisor Guidance:\n%1\n").arg(lastSupervisorVerdict_.guidance);
+    }
+    if (!lastSupervisorVerdict_.options.isEmpty()) {
+        userPrompt += QString("\nSuggested Options:\n- %1\n").arg(lastSupervisorVerdict_.options.join("\n- "));
+    }
+    if (!userNote.trimmed().isEmpty()) {
+        userPrompt += QString("\nUser Closing Note:\n%1\n").arg(userNote);
+    }
+    if (contextEngine_.activeGraphNodeCount() > 0) {
+        userPrompt += QString("\nWorking Graph:\n%1\n").arg(contextEngine_.serializeGraphXml().left(2400));
+    }
+    if (!lastAssistantText_.trimmed().isEmpty() && !looksLikeInternalArtifactEcho(lastAssistantText_)) {
+        userPrompt += QString("\nLast Valid Agent Note:\n%1\n").arg(lastAssistantText_.left(1000));
+    }
+    userPrompt += QString("\nRecent Tool Steps (total %1 calls / %2 rounds):\n%3")
+                      .arg(toolSteps_.size())
+                      .arg(roundCount_)
+                      .arg(traceLines.isEmpty() ? QString("(none)") : traceLines.join('\n'));
+
+    const quint64 token = runToken_;
+    const qint64 elapsedSec = runElapsed_.isValid() ? (runElapsed_.elapsed() / 1000) : 0;
+    const int roundsSnap = roundCount_;
+    const size_t stepsSnap = toolSteps_.size();
+
+    llmClient_->sendChat(
+        sumProv,
+        sysPrompt,
+        userPrompt,
+        sumModel,
+        0.15,
+        1600,
+        20000,
+        [this, token, fallbackReport, finishStatus, okFlag, headline, roundsSnap, stepsSnap, elapsedSec](LlmResponse r) {
+            if (!running_ || token != runToken_) return;
+            totalTokensIn_ += r.tokensIn;
+            totalTokensOut_ += r.tokensOut;
+            QString txt = r.text.trimmed();
+            txt.remove(QRegularExpression(R"(<think>[\s\S]*?</think>)", QRegularExpression::CaseInsensitiveOption));
+            txt = txt.trimmed();
+            if (!r.ok || txt.size() < 40 || looksLikeInternalArtifactEcho(txt)) {
+                finishRun(okFlag, finishStatus, fallbackReport, {});
+                return;
+            }
+            const QString footer = QString("\n\n> **%1** · 本轮累计 %2 轮 / %3 次工具调用 / 耗时 %4s；上下文与工作图已完整保留，可直接回复继续推进。")
+                                       .arg(headline)
+                                       .arg(roundsSnap)
+                                       .arg(stepsSnap)
+                                       .arg(elapsedSec);
+            finishRun(okFlag, finishStatus, txt + footer, {});
+        });
+}
+
 void DefaultAgentEngine::finishRun(bool ok, const QString& status, const QString& finalText, const QString& error) {
     running_ = false;
     waitingApproval_ = false;
@@ -1766,8 +2028,10 @@ void DefaultAgentEngine::finishRun(bool ok, const QString& status, const QString
         contextEngine_.commitTurnToStorage(currentTurnNo_);
     }
     QString effectiveText = finalText;
-    if (effectiveText.trimmed().isEmpty() && error.isEmpty() && !toolSteps_.empty()) {
-        effectiveText = QString("本轮已执行 %1 次工具调用（最后一步：%2）。").arg(toolSteps_.size()).arg(toolSteps_.back().nodeLabel);
+    if ((effectiveText.trimmed().isEmpty() || looksLikeInternalArtifactEcho(effectiveText)) && error.isEmpty() && !toolSteps_.empty()) {
+        effectiveText = buildStructuredHandoffReport(
+            "本轮执行总结",
+            "主模型未输出有效自然语言总结，系统已根据本轮工作图与工具轨迹自动生成交接报告。");
     }
     if (config_.subagentDepth == 0) {
         emit loopNodeActivated("da_out", "w_da_brain_out", ok ? "completed" : "failed", roundCount_,
@@ -2778,6 +3042,48 @@ for line in sys.stdin:
                            QString("McpClientManager E2E: live stdio handshake + 2-page tools/list (%1 tools) + zero-preload search_tools + tools/call='%2' + Skill uninstall")
                                .arg(syncRes.toolCount)
                                .arg(callRes.output.trimmed().left(24)));
+        }
+
+        // 10c. Corrupted [Turn N folded] echo guard + Structured Supervisor Handoff Report
+        {
+            const QString spoofedFold =
+                "[Turn 134 folded] auto-folded bulky turn (12809 chars): shell_command($fb = 'E:\\fastboot.exe'; Write)\n"
+                "[Original assistant text, tool calls & results hidden; restore losslessly withor unfold_turn(134).]";
+            const QString normalReply = "已完成诊断：设备当前停留在 FASTBOOT 模式，需登录官方工具完成授权验证。";
+            const bool catchSpoof = DefaultAgentEngine::looksLikeInternalArtifactEcho(spoofedFold) &&
+                                    DefaultAgentEngine::looksLikeInternalArtifactEcho("") &&
+                                    !DefaultAgentEngine::looksLikeInternalArtifactEcho(normalReply);
+
+            DefaultAgentEngine eng(&client, nullptr);
+            eng.roundCount_ = 37;
+            eng.lastSupervisorTrigger_ = "连续 3 次命令含报错输出";
+            eng.lastSupervisorVerdict_.verdict = "abort_spin";
+            eng.lastSupervisorVerdict_.diagnosis = "fastboot 层持续返回 Token Verify Failed，继续盲试无效。";
+            eng.lastSupervisorVerdict_.guidance = "建议改用官方解锁工具登录账号确认绑定状态。";
+            eng.lastSupervisorVerdict_.options = {"使用官方工具验证账号", "重启回系统检查开发者选项"};
+            StepRecord stOk;
+            stOk.nodeLabel = "shell_command · fastboot getvar unlocked";
+            stOk.status = "completed";
+            stOk.rawOutput = "unlocked: no";
+            StepRecord stFail;
+            stFail.nodeLabel = "shell_command · fastboot oem unlock";
+            stFail.status = "failed";
+            stFail.rawOutput = "FAILED (remote: 'Token Verify Failed, Reboot the device')";
+            eng.toolSteps_ = {stOk, stFail};
+
+            const QString report = eng.buildStructuredHandoffReport(
+                "旁侧监工终止空转 · 任务进展总结",
+                eng.lastSupervisorVerdict_.diagnosis);
+            const bool reportOk = report.contains("终止 / 暂停原因") &&
+                                  report.contains("Token Verify Failed") &&
+                                  report.contains("当前任务推进到了哪里") &&
+                                  report.contains("已发现的卡点") &&
+                                  report.contains("建议下一步") &&
+                                  report.contains("使用官方工具验证账号") &&
+                                  !DefaultAgentEngine::looksLikeInternalArtifactEcho(report);
+
+            allOk &= check(catchSpoof && reportOk,
+                           "Handoff & Fold-Echo Guard: blocks spoofed [Turn N folded] reply & builds 4-section supervisor handoff report");
         }
     }
 
