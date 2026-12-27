@@ -1236,7 +1236,8 @@ void AiCopilotPane::rebuildMessages() {
     if (loopRunning_) {
         const bool isToolAgent = (liveRunMode_ == "tool_agent");
         auto* liveCard = new QFrame(threadBody_);
-        liveCard->setStyleSheet(QString("QFrame { background:%1; border:1px solid %2; border-radius:11px; }")
+        liveCard->setObjectName("liveRunCard");
+        liveCard->setStyleSheet(QString("QFrame#liveRunCard { background:%1; border:1px solid %2; border-radius:11px; }")
                                     .arg(th.surfaceSubtle.name(), th.borderStrong.name()));
         auto* ll = new QVBoxLayout(liveCard);
         ll->setContentsMargins(13, 10, 13, 11);
@@ -1407,6 +1408,7 @@ void AiCopilotPane::rebuildMessages() {
                     : QString("人工把关：%1").arg(hg.prompt.isEmpty() ? hg.nodeLabel : hg.prompt),
                 liveCard);
             hTitle->setWordWrap(true);
+            hTitle->setTextInteractionFlags(Qt::TextSelectableByMouse);
             hTitle->setStyleSheet(QString("font-size:12.5px; font-weight:600; color:%1; border:none; background:transparent;").arg(th.inkPrimary.name()));
             ll->addWidget(hTitle);
 
@@ -1421,40 +1423,86 @@ void AiCopilotPane::rebuildMessages() {
                     ll->addWidget(reasonLbl);
                 } else {
                     previewEd = new QPlainTextEdit(hg.preview, liveCard);
-                    previewEd->setFixedHeight(88);
+                    previewEd->setFixedHeight(96);
+                    previewEd->setStyleSheet(QString(
+                        "QPlainTextEdit { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:7px 10px; "
+                        "font-family:'Consolas','Cascadia Mono','Microsoft YaHei UI',monospace; font-size:11.5px; }"
+                    ).arg(th.surface.name(), th.inkPrimary.name(), th.border.name()));
                     if (isToolAgent) previewEd->setReadOnly(true);
                     ll->addWidget(previewEd);
                 }
             }
 
-            // Clickable quick-option buttons for ask_user / supervisor
+            // Clickable multi-line wrapping quick-option cards for ask_user / supervisor
+            // (stacked vertically at full width with word-wrapping QLabel so long Chinese/command options NEVER clip!)
             if (!hg.options.isEmpty()) {
-                auto* optRow = new QHBoxLayout();
-                optRow->setSpacing(6);
+                auto* optCol = new QVBoxLayout();
+                optCol->setContentsMargins(0, 2, 0, 2);
+                optCol->setSpacing(6);
+                int optIndex = 0;
                 for (const QString& opt : hg.options) {
                     const QString cleanOpt = opt.trimmed();
                     if (cleanOpt.isEmpty()) continue;
-                    auto* ob = new QPushButton(cleanOpt, liveCard);
-                    ob->setFixedHeight(27);
-                    ob->setCursor(Qt::PointingHandCursor);
-                    ob->setStyleSheet(QString(
-                        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:7px; padding:0 11px; font-size:11.5px; font-weight:500; }"
-                        "QPushButton:hover { background:%4; border-color:%5; }"
-                    ).arg(th.surface.name(), th.inkPrimary.name(), th.borderStrong.name(), th.surfaceHover.name(), th.borderHover.name()));
-                    connect(ob, &QPushButton::clicked, this, [this, cleanOpt]() {
+                    ++optIndex;
+
+                    auto* optCard = new ThreadClickableCard([this, cleanOpt]() {
                         HumanDecision dec{true, cleanOpt, {}};
                         liveHumanGate_.reset();
                         rebuildMessages();
                         emit humanDecisionSubmitted(dec);
-                    });
-                    optRow->addWidget(ob);
+                    }, liveCard);
+                    optCard->setObjectName("gateOptionCard");
+                    optCard->setAttribute(Qt::WA_Hover, true);
+                    optCard->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+                    optCard->setToolTip(cleanOpt);
+                    optCard->setStyleSheet(QString(
+                        "QFrame#gateOptionCard { background:%1; border:1px solid %2; border-radius:8px; }"
+                        "QFrame#gateOptionCard:hover { background:%3; border-color:%4; }"
+                    ).arg(th.surface.name(), th.borderStrong.name(), th.surfaceHover.name(), th.borderHover.name()));
+
+                    auto* cardLay = new QHBoxLayout(optCard);
+                    cardLay->setContentsMargins(10, 7, 10, 7);
+                    cardLay->setSpacing(8);
+
+                    auto* idxBadge = new QLabel(QString::number(optIndex), optCard);
+                    idxBadge->setFixedSize(20, 20);
+                    idxBadge->setAlignment(Qt::AlignCenter);
+                    idxBadge->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+                    idxBadge->setStyleSheet(QString(
+                        "background:%1; color:%2; border:1px solid %3; border-radius:10px; font-size:11px; font-weight:600;"
+                    ).arg(th.surfaceSubtle.name(), th.inkSecondary.name(), th.border.name()));
+                    cardLay->addWidget(idxBadge, 0, Qt::AlignTop);
+
+                    auto* optLbl = new QLabel(cleanOpt, optCard);
+                    optLbl->setWordWrap(true);
+                    optLbl->setMinimumWidth(0);
+                    optLbl->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+                    optLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+                    optLbl->setStyleSheet(QString(
+                        "font-size:12px; font-weight:500; color:%1; border:none; background:transparent;"
+                    ).arg(th.inkPrimary.name()));
+                    cardLay->addWidget(optLbl, 1);
+
+                    auto* arrowLbl = new QLabel("→", optCard);
+                    arrowLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+                    arrowLbl->setStyleSheet(QString(
+                        "font-size:12px; color:%1; border:none; background:transparent;"
+                    ).arg(th.inkMuted.name()));
+                    cardLay->addWidget(arrowLbl, 0, Qt::AlignVCenter);
+
+                    optCol->addWidget(optCard);
                 }
-                optRow->addStretch(1);
-                ll->addLayout(optRow);
+                if (optIndex > 0) {
+                    ll->addLayout(optCol);
+                }
             }
 
             auto* fbEd = new QPlainTextEdit(liveCard);
-            fbEd->setFixedHeight(48);
+            fbEd->setFixedHeight(54);
+            fbEd->setStyleSheet(QString(
+                "QPlainTextEdit { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:7px 10px; font-size:12px; }"
+                "QPlainTextEdit:focus { border-color:%4; }"
+            ).arg(th.surface.name(), th.inkPrimary.name(), th.borderStrong.name(), th.borderHover.name()));
             fbEd->setPlaceholderText(isAskUser
                                          ? "输入你的回复，或说明已完成设备上/外部操作（可直接点上方快捷选项）…"
                                          : (isSupervisor
