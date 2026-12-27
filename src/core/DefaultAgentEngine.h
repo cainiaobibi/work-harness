@@ -13,6 +13,7 @@
 #include <QString>
 #include <QStringList>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace af {
@@ -30,6 +31,8 @@ struct DefaultAgentTurnConfig {
     QSet<QString> disabledTools;
     int maxToolRounds = 0;           // 0 = unlimited for progressing long tasks; LLM Sidecar Supervisor kills spin loops!
     bool enableSupervisor = true;    // Zero-history LLM Sidecar Supervisor (旁侧监工) detects & halts meaningless spin loops
+    std::optional<ProviderConfig> supervisorProvider; // Optional stronger independent provider for Supervisor (eliminates shared blind spots!)
+    QString supervisorModelOverride;
     int contextWindowTokens = 56000; // Safe budget for 64K local models (configurable: 32K/64K/128K/256K)
     int subagentDepth = 0;           // 0 = main agent; >=1 = isolated zero-history read-only sub-agent
     double temperature = 0.25;
@@ -116,6 +119,7 @@ public:
     static QString detectGitBranch(const QString& workspacePath);
 
     // Pure deterministic helpers (unit-tested in runSelfTest!)
+    static bool isSoftFailureOutput(const QString& output);
     static bool detectStagnationSignal(const std::vector<StepRecord>& steps, QString& reasonOut);
     static SupervisorVerdict parseSupervisorVerdict(const QString& rawText);
     static QString detectShellToolMisuseHint(const QString& cmd,

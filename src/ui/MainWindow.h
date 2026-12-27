@@ -131,6 +131,8 @@ private:
     int contextWindowTokens_ = 56000;
     int maxToolRounds_ = 0;               // 0 = unlimited for long autonomous tasks
     bool enableSupervisor_ = true;        // Zero-history LLM Sidecar Supervisor (旁侧监工)
+    QString supervisorProviderId_;        // Optional independent stronger provider for Sidecar Supervisor
+    QString supervisorModelOverride_;
     QSet<QString> disabledTools_;
     std::optional<HumanWaitPayload> pendingGatePayload_;
     QDateTime pendingGateSince_;

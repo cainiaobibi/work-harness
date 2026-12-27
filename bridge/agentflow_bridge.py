@@ -134,6 +134,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "contextWindowTokens": {"type": "integer"},
                 "maxToolRounds": {"type": "integer", "description": "0 = unlimited for genuine progress (governed by Sidecar Supervisor)."},
                 "enableSupervisor": {"type": "boolean"},
+                "supervisorProviderId": {"type": "string", "description": "Optional independent stronger Provider ID for Sidecar Supervisor ('' = follow main provider)."},
+                "supervisorModelOverride": {"type": "string", "description": "Optional model override for Sidecar Supervisor."},
                 "darkMode": {"type": "boolean"},
                 "aiDriver": {"type": "string", "enum": ["api", "cli"]},
                 "providerId": {"type": "string"},

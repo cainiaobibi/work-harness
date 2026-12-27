@@ -13,6 +13,7 @@
 #include <QStringList>
 #include <QTimer>
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace af {
@@ -138,6 +139,7 @@ private:
     quint64 execToken_ = 0;
     QPointer<QProcess> activeProc_;
     QPointer<QTimer> activeTimer_;
+    std::shared_ptr<void> activeProcJob_; // Win32 Job Object handle for killing full child process tree on timeout/cancel
     QPointer<QNetworkReply> activeWebReply_;
     QPointer<QNetworkAccessManager> webNam_; // Proxy-aware NAM for external web_search / web_fetch
     QPointer<PersistentAiBrowser> aiBrowser_; // Persistent hot CDP browser pool (owned by this)

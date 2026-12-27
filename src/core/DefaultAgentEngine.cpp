@@ -352,6 +352,14 @@ static double jaccardSimilarity(const QSet<QString>& a, const QSet<QString>& b) 
     return uni > 0 ? (static_cast<double>(inter) / static_cast<double>(uni)) : 0.0;
 }
 
+bool DefaultAgentEngine::isSoftFailureOutput(const QString& output) {
+    if (output.trimmed().isEmpty()) return false;
+    static const QRegularExpression kSoftFailRe(
+        R"((FullyQualifiedErrorId\s*:|CategoryInfo\s*:|Access is denied|拒绝访问|UnauthorizedAccess|PermissionDenied|Generic failure|常规故障|ReturnValue\s*:\s*[1-9]\d*|unknown option|unrecognized option|FAILED\s*\(|is not recognized as the name of a cmdlet|无法将.+项识别为|CommandNotFoundException|Command timed out|waiting for any device|\[Harness Notice\]: PowerShell returned exit_code 0))",
+        QRegularExpression::CaseInsensitiveOption);
+    return kSoftFailRe.match(output).hasMatch();
+}
+
 bool DefaultAgentEngine::detectStagnationSignal(const std::vector<StepRecord>& steps, QString& reasonOut) {
     reasonOut.clear();
     if (steps.size() < 2) return false;
@@ -373,20 +381,29 @@ bool DefaultAgentEngine::detectStagnationSignal(const std::vector<StepRecord>& s
         return true;
     }
 
-    if (steps.size() < 5) return false;
-
-    // Signal B: Failure cluster (>= 4 failures in the last 6 tool calls)
-    if (steps.size() >= 6) {
+    // Signal B: Hard OR Soft Failure Cluster (>= 3 hard failures or PowerShell exit_code=0 soft-error outputs in last 5 calls!)
+    if (steps.size() >= 3) {
         int recentFails = 0;
-        const size_t start6 = steps.size() - 6;
-        for (size_t i = start6; i < steps.size(); ++i) {
-            if (steps[i].status != "completed") ++recentFails;
+        int softFails = 0;
+        const size_t start5 = (steps.size() > 5) ? (steps.size() - 5) : 0;
+        for (size_t i = start5; i < steps.size(); ++i) {
+            const bool hardFail = (steps[i].status != "completed");
+            const bool softFail = (!hardFail && isSoftFailureOutput(steps[i].rawOutput));
+            if (hardFail || softFail) {
+                ++recentFails;
+                if (softFail) ++softFails;
+            }
         }
-        if (recentFails >= 4) {
-            reasonOut = QString("最近 6 次工具调用中出现 %1 次连续失败").arg(recentFails);
+        if (recentFails >= 3) {
+            reasonOut = softFails > 0
+                            ? QString("最近 %1 次工具调用中出现 %2 次失败/含报错输出（含 %3 次 PowerShell 伪成功报错）")
+                                  .arg(steps.size() - start5).arg(recentFails).arg(softFails)
+                            : QString("最近 %1 次工具调用中出现 %2 次连续失败").arg(steps.size() - start5).arg(recentFails);
             return true;
         }
     }
+
+    if (steps.size() < 5) return false;
 
     // Signal C: Shell command skeleton similarity spin (catches FB1..FBX / repeated oem unlock variants)
     std::vector<QSet<QString>> shellTokenSets;
@@ -500,12 +517,18 @@ void DefaultAgentEngine::runSidecarSupervisorAsync(const QString& triggerReason,
     const quint64 token = runToken_;
     const qint64 elapsedSec = runElapsed_.isValid() ? (runElapsed_.elapsed() / 1000) : 0;
 
-    emit statusUpdated(QString("旁侧监工巡检中（%1）…").arg(triggerReason));
+    const ProviderConfig& supProv = config_.supervisorProvider.has_value() ? *config_.supervisorProvider : config_.provider;
+    const QString supModel = config_.supervisorProvider.has_value()
+                                 ? config_.supervisorModelOverride
+                                 : (config_.supervisorModelOverride.trimmed().isEmpty() ? config_.modelOverride : config_.supervisorModelOverride);
+    const QString supLabel = supModel.trimmed().isEmpty() ? supProv.defaultModel : supModel.trimmed();
+
+    emit statusUpdated(QString("旁侧监工 [%1] 巡检中（%2）…").arg(supLabel, triggerReason));
     if (config_.subagentDepth == 0) {
         emit loopNodeActivated("da_supervisor", "w_da_tools_sup", "running", roundCount_, "巡检空转风险");
         emit nodeLogAppended("da_supervisor", "旁侧监工",
-                             QString("触发零历史旁侧巡检（原因：%1 · 已运行 %2 轮 / %3s / %4 次工具）…")
-                                 .arg(triggerReason)
+                             QString("触发零历史旁侧巡检 [模型：%1]（原因：%2 · 已运行 %3 轮 / %4s / %5 次工具）…")
+                                 .arg(supLabel, triggerReason)
                                  .arg(roundCount_)
                                  .arg(elapsedSec)
                                  .arg(toolSteps_.size()),
@@ -562,10 +585,10 @@ void DefaultAgentEngine::runSidecarSupervisorAsync(const QString& triggerReason,
      .arg(traceLines.join('\n'));
 
     llmClient_->sendChat(
-        config_.provider,
+        supProv,
         sysPrompt,
         userPrompt,
-        config_.modelOverride,
+        supModel,
         0.1,
         2048,
         60000,
@@ -1625,8 +1648,18 @@ void DefaultAgentEngine::recordToolResultAndAdvance(const ToolCallRequest& call,
     tm.toolName = call.name;
     tm.content = result.output.isEmpty() ? (result.ok ? QString("OK") : result.error) : result.output;
     if (config_.subagentDepth == 0 && call.name == "shell_command" && toolHintNudgesGiven_ < 3) {
-        const QString hint = detectShellToolMisuseHint(
+        QString hint = detectShellToolMisuseHint(
             call.args.value("command").toString(), activeToolSpecs_, storage_, config_.disabledTools);
+        if (hint.isEmpty() && (!result.ok || isSoftFailureOutput(result.output))) {
+            // Decoupled hammer-effect nudge: if shell hit an error/unknown option and web_search isn't active yet, suggest it!
+            bool webActive = false;
+            for (const auto& s : activeToolSpecs_) {
+                if (s.name == "web_search") { webActive = true; break; }
+            }
+            if (!webActive && ToolLibrary::resolveExecutableTool(storage_, "web_search", config_.disabledTools, false).has_value()) {
+                hint = "[Tool Library Hint]: This command hit an error/unsupported option. Instead of guessing flags or repeating failing retries, call `search_tools(category=\"web\")` to activate `web_search` and check the official procedure.";
+            }
+        }
         if (!hint.isEmpty()) {
             ++toolHintNudgesGiven_;
             tm.content += "\n\n" + hint;
@@ -1659,8 +1692,20 @@ void DefaultAgentEngine::stop() {
         const bool wasRunning = running_;
         running_ = false;
         waitingApproval_ = false;
-        // Commit any in-progress tool turn to SQLite so stopping mid-run NEVER erases context for the next turn!
+        // Close any in-flight or unexecuted tool calls with synthetic abort results BEFORE committing to SQLite,
+        // so stopping mid-run NEVER persists orphan toolCalls with empty toolResults: []!
         if (currentTurnNo_ > 0 && config_.subagentDepth == 0) {
+            for (size_t i = pendingToolIdx_; i < pendingToolCalls_.size(); ++i) {
+                const auto& abortedCall = pendingToolCalls_[i];
+                AgentChatMessage abortMsg;
+                abortMsg.role = "tool";
+                abortMsg.toolCallId = abortedCall.id;
+                abortMsg.toolName = abortedCall.name;
+                abortMsg.content = "[Tool execution aborted by user/MCP stop before completion]";
+                contextEngine_.appendToolResultToTurn(currentTurnNo_, abortMsg);
+            }
+            pendingToolCalls_.clear();
+            pendingToolIdx_ = 0;
             contextEngine_.commitTurnToStorage(currentTurnNo_);
         }
         if (wasRunning) {
@@ -2317,6 +2362,10 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
             ToolCallRequest{"s12", "shell_command", {{"command", "adb shell getprop ro.product.model"}}, {}}, ws, "ask", "local");
         const auto pL0Fb = CodexToolRunner::assessSafety(
             ToolCallRequest{"s13", "shell_command", {{"command", "fastboot devices"}}, {}}, ws, "ask", "local");
+        const auto pDisablePnp = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s14", "shell_command", {{"command", "Disable-PnpDevice -InstanceId 'USB\\VID_18D1&PID_D00D\\X' -Confirm:$false"}}, {}}, ws, "auto", "local");
+        const auto pWmiDisable = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s15", "shell_command", {{"command", "$dev = Get-WmiObject Win32_PnPEntity | Select -First 1; $dev.Disable()"}}, {}}, ws, "auto", "local");
         allOk &= check(pRunAs.level == ToolSafetyLevel::HighRisk && pRunAs.decision == ApprovalDecision::RequireApproval &&
                        pHklm.level == ToolSafetyLevel::HighRisk && pHklm.decision == ApprovalDecision::RequireApproval &&
                        pDriver.level == ToolSafetyLevel::HighRisk && pDriver.decision == ApprovalDecision::RequireApproval &&
@@ -2327,12 +2376,14 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
                        pCompoundAdb.level == ToolSafetyLevel::HighRisk && pCompoundAdb.decision == ApprovalDecision::RequireApproval && pCompoundAdb.preview.contains("命中高危子句") &&
                        pCompoundFb.level == ToolSafetyLevel::HighRisk && pCompoundFb.decision == ApprovalDecision::RequireApproval &&
                        pEncPs.level == ToolSafetyLevel::HighRisk && pEncPs.decision == ApprovalDecision::RequireApproval &&
+                       pDisablePnp.level == ToolSafetyLevel::HighRisk && pDisablePnp.decision == ApprovalDecision::RequireApproval &&
+                       pWmiDisable.level == ToolSafetyLevel::HighRisk && pWmiDisable.decision == ApprovalDecision::RequireApproval &&
                        pL0Adb.level == ToolSafetyLevel::ReadOnly && pL0Adb.decision == ApprovalDecision::Allow &&
                        pL0Prop.level == ToolSafetyLevel::ReadOnly && pL0Prop.decision == ApprovalDecision::Allow &&
                        pL0Fb.level == ToolSafetyLevel::ReadOnly && pL0Fb.decision == ApprovalDecision::Allow,
-                       "Security L0/L1/L2 compound classifier: catches & quoted-path adb reboot / fastboot oem / -EncodedCommand / RunAs / HKLM / drivers; allows L0 adb devices/getprop & fastboot devices");
+                       "Security L0/L1/L2 compound classifier: catches Disable-PnpDevice, WMI .Disable(), & quoted-path adb reboot / fastboot oem / -EncodedCommand / RunAs / HKLM / drivers; allows L0 reads");
 
-        // 9b. Semantic Stagnation Detector (catches early 2-of-4 timeouts & FB1..FB5 C# spin, NEVER false-triggers on real diverse progress!)
+        // 9b. Semantic Stagnation Detector (catches early 2-of-4 timeouts, PowerShell exit_code=0 soft errors & FB1..FB5 spin!)
         std::vector<StepRecord> earlyTimeoutSteps;
         for (int i = 0; i < 3; ++i) {
             StepRecord sr;
@@ -2343,6 +2394,22 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
         }
         QString reason1;
         const bool hitTimeout = DefaultAgentEngine::detectStagnationSignal(earlyTimeoutSteps, reason1);
+
+        std::vector<StepRecord> softFailSteps;
+        const QStringList fakeZeroOuts = {
+            "exit_code: 0\noutput:\nDisable-PnpDevice : 常规故障\nFullyQualifiedErrorId : HRESULT 0x80041001",
+            "exit_code: 0\noutput:\nReturnValue : 2\nGeneric failure",
+            "exit_code: 0\noutput:\nfastboot: unknown option -- i"
+        };
+        for (const QString& fo : fakeZeroOuts) {
+            StepRecord sr;
+            sr.nodeLabel = "shell_command · probe";
+            sr.status = "completed"; // PowerShell ';' masked exit_code=0!
+            sr.rawOutput = fo;
+            softFailSteps.push_back(sr);
+        }
+        QString reasonSoft;
+        const bool hitSoftFail = DefaultAgentEngine::detectStagnationSignal(softFailSteps, reasonSoft);
 
         std::vector<StepRecord> spinSteps;
         for (int i = 1; i <= 5; ++i) {
@@ -2369,9 +2436,32 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
         }
         QString reason3;
         const bool falsePositive = DefaultAgentEngine::detectStagnationSignal(healthySteps, reason3);
-        allOk &= check(hitTimeout && hitSpin && !falsePositive,
-                       QString("Stagnation Detector: catches timeout cluster + FB1..FB5 spin, 0 false positives on healthy work (%1 | %2)")
-                           .arg(reason1, reason2));
+        allOk &= check(hitTimeout && hitSoftFail && hitSpin && !falsePositive,
+                       QString("Stagnation Detector: catches 2-of-4 timeouts + PowerShell exit_code=0 soft errors + FB1..FB5 spin, 0 false positives (%1 | %2)")
+                           .arg(reasonSoft, reason2));
+
+        // 9b2. Win32 Job Object process-tree cleanup on timeout (must kill grandchild process leaving ZERO zombies!)
+        {
+            const QString pidFile = QDir(ws).filePath("grandchild_pid.txt");
+            const QString spawnCmd = QString(
+                "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 45' -PassThru -WindowStyle Hidden; "
+                "Set-Content -Path '%1' -Value $p.Id; Start-Sleep -Seconds 30"
+            ).arg(QString(pidFile).replace('\'', "''"));
+            const auto trTo = execSync("shell_command", {{"command", spawnCmd}, {"timeout_ms", 2000}});
+            QFile pf(pidFile);
+            int childPid = 0;
+            if (pf.open(QIODevice::ReadOnly)) {
+                childPid = QString::fromUtf8(pf.readAll()).trimmed().toInt();
+                pf.close();
+            }
+            bool childStillAlive = false;
+            if (childPid > 0) {
+                const auto chk = execSync("shell_command", {{"command", QString("if (Get-Process -Id %1 -ErrorAction SilentlyContinue) { 'ALIVE' } else { 'DEAD' }").arg(childPid)}});
+                childStillAlive = chk.output.contains("ALIVE");
+            }
+            allOk &= check(!trTo.ok && trTo.output.contains("child process tree terminated") && childPid > 0 && !childStillAlive,
+                           QString("ProcessTreeGuard: shell timeout killed grandchild PID %1 (0 zombie processes left)").arg(childPid));
+        }
 
         // 9c. Sidecar Supervisor JSON verdict parser (strips <think> + fences safely)
         const QString supSample = "<think>Agent repeated fastboot 16 times.</think>\n```json\n{\"verdict\":\"ask_user\",\"progress_made\":false,\"diagnosis\":\"需要用户在平板确认\",\"guidance\":\"请查看平板屏幕是否弹出解锁确认\",\"options\":[\"已确认\",\"没有弹窗\"]}\n```";

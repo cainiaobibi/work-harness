@@ -20,6 +20,11 @@
 #include <algorithm>
 #include <memory>
 
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <tlhelp32.h>
+#endif
+
 namespace af {
 
 namespace {
@@ -112,6 +117,126 @@ bool isPrivateOrLocalHost(const QString& hostRaw) {
         }
     }
     return false;
+}
+
+// Cross-process-tree killer backed by Win32 Job Objects + taskkill /T /F fallback.
+// Guarantees zero zombie child processes (e.g. orphaned fastboot.exe / adb.exe / node.exe)
+// whenever a shell_command or custom CLI tool times out or is cancelled, WITHOUT killing
+// intentionally backgrounded servers when a command exits normally!
+struct ProcessTreeGuard {
+    qint64 rootPid = 0;
+#ifdef Q_OS_WIN
+    HANDLE job = nullptr;
+#endif
+
+    void attachToProcess(QProcess* proc) {
+        if (!proc) return;
+        rootPid = proc->processId();
+#ifdef Q_OS_WIN
+        if (rootPid <= 0 || job != nullptr) return;
+        HANDLE j = CreateJobObjectW(nullptr, nullptr);
+        if (!j) return;
+        HANDLE hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(rootPid));
+        if (!hProc) {
+            CloseHandle(j);
+            return;
+        }
+        if (AssignProcessToJobObject(j, hProc)) {
+            job = j;
+        } else {
+            CloseHandle(j);
+        }
+        CloseHandle(hProc);
+#endif
+    }
+
+    static void killDescendantsViaSnapshot(DWORD rootPid) {
+#ifdef Q_OS_WIN
+        if (rootPid == 0) return;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE) return;
+
+        std::vector<std::pair<DWORD, DWORD>> edges; // (pid, parentPid)
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                edges.emplace_back(pe.th32ProcessID, pe.th32ParentProcessID);
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+
+        // BFS from rootPid to collect full descendant tree while rootPid is still alive
+        std::vector<DWORD> toKill;
+        std::vector<DWORD> queue{rootPid};
+        QSet<DWORD> visited{rootPid};
+        while (!queue.empty()) {
+            const DWORD cur = queue.back();
+            queue.pop_back();
+            for (const auto& [pid, ppid] : edges) {
+                if (ppid == cur && !visited.contains(pid)) {
+                    visited.insert(pid);
+                    queue.push_back(pid);
+                    toKill.push_back(pid);
+                }
+            }
+        }
+        // Kill deepest descendants first (bottom-up), then rootPid
+        for (int i = static_cast<int>(toKill.size()) - 1; i >= 0; --i) {
+            if (HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, toKill[static_cast<size_t>(i)])) {
+                TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+        if (HANDLE hRoot = OpenProcess(PROCESS_TERMINATE, FALSE, rootPid)) {
+            TerminateProcess(hRoot, 1);
+            CloseHandle(hRoot);
+        }
+#else
+        Q_UNUSED(rootPid);
+#endif
+    }
+
+    void terminateTree(QProcess* proc) {
+        const qint64 pid = (proc && proc->processId() > 0) ? proc->processId() : rootPid;
+#ifdef Q_OS_WIN
+        // 1. Walk live OS process tree bottom-up BEFORE parent exits (catches ShellExecuteEx / Start-Process children too!)
+        if (pid > 0) {
+            killDescendantsViaSnapshot(static_cast<DWORD>(pid));
+        }
+        // 2. Also terminate the Win32 Job Object (catches any re-parented grandchildren whose intermediate parent already exited!)
+        if (job != nullptr) {
+            TerminateJobObject(job, 1);
+            CloseHandle(job);
+            job = nullptr;
+        }
+#endif
+        if (proc && proc->state() != QProcess::NotRunning) {
+            proc->kill();
+            proc->waitForFinished(400);
+        }
+    }
+
+    void releaseNormal() {
+#ifdef Q_OS_WIN
+        if (job != nullptr) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+#endif
+    }
+
+    ~ProcessTreeGuard() {
+        releaseNormal();
+    }
+};
+
+bool hasPowerShellSoftError(const QString& outStr) {
+    if (outStr.trimmed().isEmpty()) return false;
+    static const QRegularExpression kSoftErrRe(
+        R"((FullyQualifiedErrorId\s*:|CategoryInfo\s*:|Access is denied|拒绝访问|UnauthorizedAccess|PermissionDenied|Generic failure|常规故障|ReturnValue\s*:\s*[1-9]\d*|unknown option|unrecognized option|FAILED\s*\(|is not recognized as the name of a cmdlet|无法将.+项识别为|CommandNotFoundException))",
+        QRegularExpression::CaseInsensitiveOption);
+    return kSoftErrRe.match(outStr).hasMatch();
 }
 
 // Optional user-configured proxy (or Windows system proxy) for public internet hosts ONLY;
@@ -420,6 +545,10 @@ ShellL2Match classifyHighRiskShell(const QString& cmd) {
          "L2 系统注册表写入/修改（HKLM）"},
         {QRegularExpression(R"(^(pnputil(\.exe)?\b[^\r\n]*(\/add-driver|\/install|\/delete-driver|-a\b|-i\b|-d\b)|zadig(\.exe)?\b|devcon(\.exe)?\s+(install|update|remove|dp_add|dp_delete)\b|infdefaultinstall\b|rundll32(\.exe)?\b[^\r\n]*setupapi))", QRegularExpression::CaseInsensitiveOption),
          "L2 操作系统内核驱动安装/强制替换（pnputil / Zadig / devcon）"},
+        {QRegularExpression(R"(^((Disable|Enable|Remove)-PnpDevice\b|(Disable|Enable|Remove)-NetAdapter\b|(Stop|Restart)-Service\b))", QRegularExpression::CaseInsensitiveOption),
+         "L2 系统硬件设备或网络适配器状态变更（Disable-PnpDevice / NetAdapter / Service）"},
+        {QRegularExpression(R"((Win32_PnPEntity[^\r\n]*\.(Disable|Enable|Reset|Delete)\s*\(|\$[A-Za-z_][A-Za-z0-9_]*\.(Disable|Enable)\s*\(\s*\)|Invoke-(Cim|Wmi)Method\b[^\r\n]*(Disable|Enable|Delete|Reset)))", QRegularExpression::CaseInsensitiveOption),
+         "L2 WMI/CIM 系统硬件设备控制操作（.Disable() / Invoke-CimMethod）"},
         {QRegularExpression(R"(--force-drivers\b)", QRegularExpression::CaseInsensitiveOption),
          "L2 强制替换 USB/内核驱动（--force-drivers）"},
         {QRegularExpression(R"(^(schtasks(\.exe)?\b[^\r\n]*\/(create|change|delete)|New-ScheduledTask\b|Register-ScheduledTask\b|sc(\.exe)?\s+(create|config|delete|stop)\b|New-Service\b|Set-Service\b))", QRegularExpression::CaseInsensitiveOption),
@@ -1029,13 +1158,16 @@ void CodexToolRunner::cleanupActiveProcess() {
         activeTimer_ = nullptr;
     }
     if (activeProc_) {
-        if (activeProc_->state() != QProcess::NotRunning) {
+        if (auto guard = std::static_pointer_cast<ProcessTreeGuard>(activeProcJob_)) {
+            guard->terminateTree(activeProc_.data());
+        } else if (activeProc_->state() != QProcess::NotRunning) {
             activeProc_->kill();
             activeProc_->waitForFinished(400);
         }
         activeProc_->deleteLater();
         activeProc_ = nullptr;
     }
+    activeProcJob_.reset();
     if (activeWebReply_) {
         activeWebReply_->abort();
         activeWebReply_->deleteLater();
@@ -1466,7 +1598,9 @@ void CodexToolRunner::runShellCommand(const QJsonObject& args,
     auto finishedFlag = std::make_shared<bool>(false);
 
     auto* proc = new QProcess(this);
+    auto procGuard = std::make_shared<ProcessTreeGuard>();
     activeProc_ = proc;
+    activeProcJob_ = procGuard;
     proc->setProcessChannelMode(QProcess::MergedChannels);
     QProcessEnvironment penv = QProcessEnvironment::systemEnvironment();
     penv.insert("AGENTFLOW_ENV", isSandbox ? "sandbox" : "local");
@@ -1481,10 +1615,19 @@ void CodexToolRunner::runShellCommand(const QJsonObject& args,
     timer->setSingleShot(true);
     activeTimer_ = timer;
 
-    auto finish = [this, token, proc, timer, elapsed, finishedFlag, cb = std::move(callback)](bool timedOut, int exitCode, const QString& extraErr) mutable {
+    connect(proc, &QProcess::started, this, [proc, procGuard]() {
+        procGuard->attachToProcess(proc);
+    });
+
+    auto finish = [this, token, proc, procGuard, timer, elapsed, finishedFlag, cb = std::move(callback)](bool timedOut, int exitCode, const QString& extraErr) mutable {
         if (*finishedFlag) return;
         *finishedFlag = true;
         if (timer) { timer->stop(); timer->deleteLater(); }
+        if (timedOut) {
+            procGuard->terminateTree(proc);
+        } else {
+            procGuard->releaseNormal();
+        }
         QString outStr;
         if (proc) {
             outStr = QString::fromUtf8(proc->readAllStandardOutput());
@@ -1493,13 +1636,14 @@ void CodexToolRunner::runShellCommand(const QJsonObject& args,
         if (token != execToken_) return;
         activeProc_ = nullptr;
         activeTimer_ = nullptr;
+        activeProcJob_.reset();
 
         ToolExecResult r;
         r.durationMs = static_cast<int>(elapsed->elapsed());
         const double wallSec = r.durationMs / 1000.0;
         if (timedOut) {
             r.ok = false;
-            r.error = QString("Command timed out after %1s.").arg(QString::number(wallSec, 'f', 1));
+            r.error = QString("Command timed out after %1s (entire child process tree terminated).").arg(QString::number(wallSec, 'f', 1));
             r.output = r.error + (outStr.trimmed().isEmpty() ? QString() : ("\nPartial output:\n" + truncateMiddle(outStr, 8000)));
         } else if (!extraErr.isEmpty()) {
             r.ok = false;
@@ -1512,13 +1656,16 @@ void CodexToolRunner::runShellCommand(const QJsonObject& args,
                            .arg(exitCode)
                            .arg(QString::number(wallSec, 'f', 2))
                            .arg(body);
+            if (r.ok && hasPowerShellSoftError(outStr)) {
+                r.output += "\n[Harness Notice]: PowerShell returned exit_code 0 (often because statements were chained with ';'), "
+                            "but explicit errors appeared in the output above. Inspect the error before retrying.";
+            }
             if (!r.ok) r.error = QString("Command exited with code %1").arg(exitCode);
         }
         if (cb) cb(std::move(r));
     };
 
-    connect(timer, &QTimer::timeout, this, [proc, finish]() mutable {
-        if (proc && proc->state() != QProcess::NotRunning) proc->kill();
+    connect(timer, &QTimer::timeout, this, [finish]() mutable {
         finish(true, -1, {});
     });
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
@@ -2097,7 +2244,9 @@ void CodexToolRunner::executeCustomTool(const CustomToolRecord& rec,
     const quint64 token = ++execToken_;
 
     auto* proc = new QProcess(this);
+    auto procGuard = std::make_shared<ProcessTreeGuard>();
     activeProc_ = proc;
+    activeProcJob_ = procGuard;
     proc->setWorkingDirectory(QDir(wd).exists() ? wd : QDir::currentPath());
     proc->setProcessChannelMode(QProcess::SeparateChannels);
 
@@ -2116,18 +2265,24 @@ void CodexToolRunner::executeCustomTool(const CustomToolRecord& rec,
     elapsed->start();
     auto timedOut = std::make_shared<bool>(false);
 
+    connect(proc, &QProcess::started, this, [proc, procGuard]() {
+        procGuard->attachToProcess(proc);
+    });
+
     auto* timer = new QTimer(this);
     activeTimer_ = timer;
     timer->setSingleShot(true);
-    connect(timer, &QTimer::timeout, this, [proc, timedOut]() {
+    connect(timer, &QTimer::timeout, this, [proc, procGuard, timedOut]() {
         *timedOut = true;
-        if (proc->state() != QProcess::NotRunning) proc->kill();
+        procGuard->terminateTree(proc);
     });
 
     auto cbPtr = std::make_shared<std::function<void(ToolExecResult)>>(std::move(callback));
-    connect(proc, &QProcess::finished, this, [this, token, proc, timer, elapsed, timedOut, cbPtr](int exitCode, QProcess::ExitStatus exitStatus) {
+    connect(proc, &QProcess::finished, this, [this, token, proc, procGuard, timer, elapsed, timedOut, cbPtr](int exitCode, QProcess::ExitStatus exitStatus) {
+        if (*timedOut) procGuard->terminateTree(proc);
+        else procGuard->releaseNormal();
         if (activeTimer_ == timer) { timer->stop(); timer->deleteLater(); activeTimer_.clear(); }
-        if (activeProc_ == proc) activeProc_.clear();
+        if (activeProc_ == proc) { activeProc_.clear(); activeProcJob_.reset(); }
         const QString stdoutStr = QString::fromUtf8(proc->readAllStandardOutput());
         const QString stderrStr = QString::fromUtf8(proc->readAllStandardError());
         proc->deleteLater();

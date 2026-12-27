@@ -62,6 +62,8 @@ MainWindow::MainWindow(const QString& dataDir, QWidget* parent)
     contextWindowTokens_ = qBound(8192, storage_->getSetting("default_agent_context_window", "56000").toInt(), 1000000);
     maxToolRounds_ = qBound(0, storage_->getSetting("default_agent_max_rounds", "0").toInt(), 10000);
     enableSupervisor_ = (storage_->getSetting("default_agent_supervisor", "1") != "0");
+    supervisorProviderId_ = storage_->getSetting("default_agent_supervisor_provider", "").trimmed();
+    supervisorModelOverride_ = storage_->getSetting("default_agent_supervisor_model", "").trimmed();
 
     if (storage_->listWorkflows().empty()) {
         const auto tpls = starterTemplates();
@@ -892,6 +894,8 @@ void MainWindow::saveDefaultAgentSettings() {
     storage_->setSetting("default_agent_context_window", QString::number(contextWindowTokens_));
     storage_->setSetting("default_agent_max_rounds", QString::number(maxToolRounds_));
     storage_->setSetting("default_agent_supervisor", enableSupervisor_ ? "1" : "0");
+    storage_->setSetting("default_agent_supervisor_provider", supervisorProviderId_);
+    storage_->setSetting("default_agent_supervisor_model", supervisorModelOverride_);
     QStringList dis(disabledTools_.begin(), disabledTools_.end());
     dis.sort();
     storage_->setSetting("default_agent_disabled_tools", dis.join(','));
@@ -1581,6 +1585,38 @@ void MainWindow::showRunModeMenu(QWidget* anchor) {
             saveDefaultAgentSettings();
         });
 
+        auto* supModelSub = menu.addCleanMenu("旁侧监工模型", renderVectorIcon(IconId::Cpu, theme_.inkSecondary, 14));
+        QString supHint = "跟随主模型";
+        if (!supervisorProviderId_.isEmpty()) {
+            if (const auto sp = storage_->getProvider(supervisorProviderId_)) supHint = sp->name.left(12);
+        }
+        CleanMenu::setShortcutHint(supModelSub->menuAction(), supHint);
+        supModelSub->setMinCardWidth(252);
+        supModelSub->addSectionTitle("为监工指定独立更强模型（消除同脑盲区）");
+        QAction* followMainAct = supModelSub->addAction("跟随主模型（默认）");
+        followMainAct->setCheckable(true);
+        followMainAct->setChecked(supervisorProviderId_.isEmpty());
+        connect(followMainAct, &QAction::triggered, this, [this]() {
+            supervisorProviderId_.clear();
+            supervisorModelOverride_.clear();
+            saveDefaultAgentSettings();
+        });
+        const auto allProvs = storage_->listProviders();
+        if (!allProvs.empty()) {
+            supModelSub->addSeparator();
+            for (const auto& p : allProvs) {
+                QAction* pa = supModelSub->addAction(p.name);
+                pa->setCheckable(true);
+                pa->setChecked(supervisorProviderId_ == p.id);
+                CleanMenu::setShortcutHint(pa, p.defaultModel.left(16));
+                connect(pa, &QAction::triggered, this, [this, pid = p.id]() {
+                    supervisorProviderId_ = pid;
+                    supervisorModelOverride_.clear();
+                    saveDefaultAgentSettings();
+                });
+            }
+        }
+
         auto* rndSub = menu.addCleanMenu("单轮工具轮数上限", renderVectorIcon(IconId::Repeat, theme_.inkSecondary, 14));
         CleanMenu::setShortcutHint(rndSub->menuAction(), maxToolRounds_ == 0 ? QString("无限") : QString("%1 轮").arg(maxToolRounds_));
         rndSub->setMinCardWidth(256);
@@ -1925,6 +1961,12 @@ void MainWindow::executeDirectChat(const QString& taskText,
     cfg.approvalPolicy = toolApprovalPolicy_;
     cfg.maxToolRounds = maxToolRounds_;
     cfg.enableSupervisor = enableSupervisor_;
+    if (!supervisorProviderId_.isEmpty()) {
+        if (const auto supOpt = storage_->getProvider(supervisorProviderId_)) {
+            cfg.supervisorProvider = *supOpt;
+        }
+    }
+    cfg.supervisorModelOverride = supervisorModelOverride_;
     cfg.contextWindowTokens = contextWindowTokens_;
     reloadDisabledToolsFromLibrary();
     cfg.disabledTools = disabledTools_;
@@ -2518,6 +2560,8 @@ void MainWindow::wireLocalBridge() {
                 {"contextWindowTokens", contextWindowTokens_},
                 {"maxToolRounds", maxToolRounds_},
                 {"enableSupervisor", enableSupervisor_},
+                {"supervisorProviderId", supervisorProviderId_},
+                {"supervisorModelOverride", supervisorModelOverride_},
                 {"darkMode", theme_.dark},
                 {"aiDriver", aiConfig_.driver},
                 {"providerId", aiConfig_.providerId},
@@ -2546,6 +2590,12 @@ void MainWindow::wireLocalBridge() {
             }
             if (body.contains("enableSupervisor")) {
                 enableSupervisor_ = body.value("enableSupervisor").toBool(enableSupervisor_);
+            }
+            if (body.contains("supervisorProviderId")) {
+                supervisorProviderId_ = body.value("supervisorProviderId").toString().trimmed();
+            }
+            if (body.contains("supervisorModelOverride")) {
+                supervisorModelOverride_ = body.value("supervisorModelOverride").toString().trimmed();
             }
             if (body.contains("darkMode")) {
                 setDarkMode(body.value("darkMode").toBool(theme_.dark));
