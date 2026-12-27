@@ -2364,6 +2364,24 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
                            .arg(rawSetting.left(6))
                            .arg(loadedProv.has_value() ? 1 : 0));
 
+        // 9g. Storage auto-heals poisoned workflow_id='builtin_default_agent' threads back to '' (DefaultAgentEngine)
+        {
+            const QString healDbPath = QDir(ws).filePath("heal_default_wf.db");
+            {
+                Storage s1(healDbPath);
+                s1.init();
+                s1.saveProject(ProjectRecord{"p_heal", "HealProj", ws, {}, {}});
+                s1.saveThread(ThreadRecord{"t_heal", "p_heal", "HealThread", "builtin_default_agent", "sandbox", {}, {}});
+            }
+            {
+                Storage s2(healDbPath);
+                s2.init();
+                const auto healed = s2.getThread("t_heal");
+                allOk &= check(healed.has_value() && healed->workflowId.isEmpty(),
+                               "Storage auto-heal: resets poisoned workflow_id='builtin_default_agent' back to '' (real DefaultAgentEngine)");
+            }
+        }
+
         // 9f. Clean defaultAgentLoopBlueprint (zero red-team template leakage + real da_supervisor node + maxRetries=0)
         const auto defBp = defaultAgentLoopBlueprint();
         const NodeSpec* nBrain = defBp.graph.findNode("da_brain");

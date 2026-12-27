@@ -397,11 +397,11 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "agentflow_trigger_run",
-        "description": "Trigger execution of the current or specified workflow in sandbox, local, or dry_run mode.",
+        "description": "Trigger execution of the active agent/workflow in sandbox, local, or dry_run mode. When the active workflow is builtin_default_agent, routes directly to the real DefaultAgentEngine (with live tool logs); for normal chat prompts, agentflow_send_message is also available.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "workflowId": {"type": "string", "description": "Optional workflow ID to load before running."},
+                "workflowId": {"type": "string", "description": "Optional workflow ID (use 'builtin_default_agent' for Default Codex Agent)."},
                 "mode": {"type": "string", "enum": ["sandbox", "local", "dry_run"], "default": "sandbox"},
                 "input": {"type": "string", "description": "Task input text."},
             },

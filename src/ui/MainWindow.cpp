@@ -605,7 +605,7 @@ void MainWindow::inspectNodeById(const QString& nodeId) {
 }
 
 void MainWindow::runDemoTaskForQa(const QString& taskText) {
-    if (activeThread_.workflowId.isEmpty() && !currentWorkflow_.id.isEmpty()) {
+    if (activeThread_.workflowId.isEmpty() && !currentWorkflow_.id.isEmpty() && currentWorkflow_.id != "builtin_default_agent") {
         activeThread_.workflowId = currentWorkflow_.id;
         storage_->saveThread(activeThread_);
         syncSummaries();
@@ -724,6 +724,10 @@ void MainWindow::loadThread(const QString& threadId) {
     if (dirty_) saveCurrentWorkflow(true);
 
     activeThread_ = *tOpt;
+    if (activeThread_.workflowId == "builtin_default_agent") {
+        activeThread_.workflowId.clear();
+        storage_->saveThread(activeThread_);
+    }
     activeProject_ = {};
     for (const auto& p : storage_->listProjects()) {
         if (p.id == activeThread_.projectId) { activeProject_ = p; break; }
@@ -1766,7 +1770,12 @@ void MainWindow::handleUserTask(const QString& taskText, const std::vector<Compo
     storage_->appendThreadMessage(uMsg);
     if (clearThreadBtn_) clearThreadBtn_->setVisible(true);
 
-    if (activeThread_.workflowId.isEmpty()) {
+    if (activeThread_.workflowId.isEmpty() || activeThread_.workflowId == "builtin_default_agent") {
+        if (activeThread_.workflowId == "builtin_default_agent") {
+            activeThread_.workflowId.clear();
+            storage_->saveThread(activeThread_);
+            syncSummaries();
+        }
         executeDirectChat(taskText, attachedFiles, priorHistory, extraContext);
         return;
     }
@@ -3326,25 +3335,48 @@ void MainWindow::wireLocalBridge() {
         }
 
         if (method == "POST" && path == "/api/workflow/run") {
-            if (engine_->isRunning()) { respond(409, {{"ok", false}, {"error", "Workflow engine is already running"}}); return; }
+            if (engine_->isRunning() || defaultAgent_->isRunning()) {
+                respond(409, {{"ok", false}, {"error", "An agent or workflow is already running"}});
+                return;
+            }
             const QString wfId = body.value("workflowId").toString().trimmed();
-            if (!wfId.isEmpty() && wfId != currentWorkflow_.id) {
-                if (storage_->getWorkflow(wfId).has_value()) loadWorkflow(wfId);
+            if (wfId == "builtin_default_agent") {
+                activeThread_.workflowId.clear();
+                storage_->saveThread(activeThread_);
+                loadDefaultAgentCanvas();
+            } else if (!wfId.isEmpty() && wfId != currentWorkflow_.id) {
+                if (storage_->getWorkflow(wfId).has_value()) {
+                    loadWorkflow(wfId);
+                    activeThread_.workflowId = wfId;
+                    storage_->saveThread(activeThread_);
+                }
             }
             const QString mode = body.value("mode").toString().trimmed().toLower();
             if (!mode.isEmpty()) {
                 activeThread_.runMode = (mode == "live") ? QString("local") : mode;
+                storage_->saveThread(activeThread_);
             }
             const QString inp = body.value("input").toString("外部触发执行任务");
-            if (activeThread_.workflowId.isEmpty() && !currentWorkflow_.id.isEmpty() && currentWorkflow_.id != "builtin_default_agent") {
+            if (activeThread_.workflowId == "builtin_default_agent") {
+                activeThread_.workflowId.clear();
+                storage_->saveThread(activeThread_);
+            } else if (activeThread_.workflowId.isEmpty() && !currentWorkflow_.id.isEmpty() && currentWorkflow_.id != "builtin_default_agent") {
                 activeThread_.workflowId = currentWorkflow_.id;
                 storage_->saveThread(activeThread_);
-                syncSummaries();
             }
-            setCanvasOpen(true);
+            const bool isDefaultAgent = activeThread_.workflowId.isEmpty();
+            syncSummaries();
+            setAgentStoreOpen(false);
+            setToolLibraryOpen(false);
+            if (!isDefaultAgent) setCanvasOpen(true);
             threadPane_->appendUserMessage(inp);
             handleUserTask(inp, {});
-            respond(200, {{"ok", true}, {"status", "started"}, {"workflowId", currentWorkflow_.id}, {"mode", activeThread_.runMode}});
+            respond(200, {
+                {"ok", true}, {"status", "started"},
+                {"engine", isDefaultAgent ? "default_agent" : "workflow"},
+                {"workflowId", isDefaultAgent ? QString("builtin_default_agent") : currentWorkflow_.id},
+                {"mode", activeThread_.runMode}
+            });
             return;
         }
 

@@ -212,6 +212,13 @@ bool Storage::init() {
         }
     }
 
+    // Auto-heal legacy threads accidentally bound to visualization-only "builtin_default_agent"
+    // so they always route to the real DefaultAgentEngine (with live tool logs) instead of mock ExecutionEngine!
+    {
+        QSqlQuery heal(database);
+        heal.exec("UPDATE threads SET workflow_id='' WHERE workflow_id='builtin_default_agent'");
+    }
+
     // Transparently migrate any legacy plaintext provider API keys to DPAPI ciphertext at rest
     {
         QSqlQuery sel(database);
