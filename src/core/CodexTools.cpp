@@ -136,6 +136,9 @@ struct ProcessTreeGuard {
         if (rootPid <= 0 || job != nullptr) return;
         HANDLE j = CreateJobObjectW(nullptr, nullptr);
         if (!j) return;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(j, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
         HANDLE hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(rootPid));
         if (!hProc) {
             CloseHandle(j);
@@ -220,6 +223,12 @@ struct ProcessTreeGuard {
     void releaseNormal() {
 #ifdef Q_OS_WIN
         if (job != nullptr) {
+            // Clear KILL_ON_JOB_CLOSE before closing on clean exit so intentionally detached
+            // background dev servers started by a normal command survive, while crashes/timeouts
+            // still kill the full process tree automatically.
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+            jeli.BasicLimitInformation.LimitFlags = 0;
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
             CloseHandle(job);
             job = nullptr;
         }
@@ -475,7 +484,25 @@ QStringList splitShellStatements(const QString& cmd) {
     return segments;
 }
 
-QString normalizeShellSegment(const QString& rawSeg) {
+QHash<QString, QString> extractShellVarMap(const QString& cmd) {
+    QHash<QString, QString> vars;
+    static const QRegularExpression kVarAssignRe(
+        R"re(\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))\s*=\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s;|\r\n]+)))re");
+    auto it = kVarAssignRe.globalMatch(cmd);
+    while (it.hasNext()) {
+        const auto m = it.next();
+        const QString name = (m.captured(1).isEmpty() ? m.captured(2) : m.captured(1)).toLower();
+        QString val = !m.captured(3).isEmpty() ? m.captured(3)
+                    : (!m.captured(4).isEmpty() ? m.captured(4) : m.captured(5));
+        val = val.trimmed();
+        if (!name.isEmpty() && !val.isEmpty()) {
+            vars.insert(name, val);
+        }
+    }
+    return vars;
+}
+
+QString normalizeShellSegment(const QString& rawSeg, const QHash<QString, QString>& varMap = {}) {
     QString s = rawSeg.trimmed();
     // Strip leading PowerShell call/dot-source operators (`& `, `. `) and opening parens
     while (s.startsWith('&') || s.startsWith('(') || s.startsWith('@')) {
@@ -502,6 +529,20 @@ QString normalizeShellSegment(const QString& rawSeg) {
         rest = s.mid(sp).trimmed();
     }
 
+    // Resolve PowerShell variable-indirect executable calls like `$fb = 'E:\...\fastboot.exe'; & $fb oem unlock`
+    // (Skip when this segment is the assignment `$fb = '...'` itself so `$fb = '...fastboot.exe'; & $fb devices` doesn't false-positive!)
+    const bool isAssignment = rest.startsWith('=') || rest.startsWith("+=") || rest.startsWith("-=");
+    if (!isAssignment && head.startsWith('$') && !varMap.isEmpty()) {
+        QString varName = head.mid(1);
+        if (varName.startsWith('{') && varName.endsWith('}')) {
+            varName = varName.mid(1, varName.size() - 2);
+        }
+        const QString resolved = varMap.value(varName.toLower()).trimmed();
+        if (!resolved.isEmpty()) {
+            head = resolved;
+        }
+    }
+
     // If head looks like a path (contains \ or /), reduce to its executable basename (e.g. C:\...\fastboot.exe -> fastboot.exe)
     const int lastSlash = qMax(head.lastIndexOf('\\'), head.lastIndexOf('/'));
     if (lastSlash >= 0 && lastSlash + 1 < head.size()) {
@@ -516,9 +557,9 @@ struct ShellL2Match {
     bool hit() const { return !reason.isEmpty(); }
 };
 
-// L2 Command-Level High-Risk Policy Classifier (Split -> Normalize -> Max-Risk Aggregation).
+// L2 Command-Level High-Risk Policy Classifier (Split -> Var-Resolve -> Normalize -> Cross-Segment -> Max-Risk).
 // Catches UAC elevation, registry writes, kernel driver replacement, persistence/services,
-// obfuscated execution, hardware/Bootloader mode switches & flashing, and destructive ops.
+// obfuscated execution, hardware/Bootloader mode switches & flashing (including variable-indirect `& $fb ...`), and destructive ops.
 ShellL2Match classifyHighRiskShell(const QString& cmd) {
     // 0. Whole-command cross-pipe chains (e.g. download-and-execute: `irm ... | iex`)
     static const QRegularExpression kDownloadExecRe(
@@ -526,6 +567,26 @@ ShellL2Match classifyHighRiskShell(const QString& cmd) {
         QRegularExpression::CaseInsensitiveOption);
     if (const auto dm = kDownloadExecRe.match(cmd); dm.hasMatch()) {
         return {"L2 远程下载并直接执行脚本链（download-and-execute）", dm.captured(0).simplified().left(140)};
+    }
+
+    // 0b. Cross-segment whole-command correlation for indirect/dynamic variable calls (e.g. `$fb = ...; & $fb oem unlock`)
+    static const QRegularExpression kMentionsFastbootRe(R"(\bfastboot(\.exe)?\b)", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression kFastbootDangerArgsRe(
+        R"((^|[;&|\s])(oem\s+\S+|flashing\s+\S+|flash\s+\S+|erase\s+\S+|format\s+\S+|reboot(\s|$|;)|boot\s+\S+|set_active\s+\S+|update\s+\S+))",
+        QRegularExpression::CaseInsensitiveOption);
+    if (kMentionsFastbootRe.match(cmd).hasMatch()) {
+        if (const auto fm = kFastbootDangerArgsRe.match(cmd); fm.hasMatch()) {
+            return {"L2 硬件/Bootloader 刷写、解锁或重启指令（fastboot 跨段/变量调用）", fm.captured(0).simplified().left(140)};
+        }
+    }
+    static const QRegularExpression kMentionsAdbRe(R"(\badb(\.exe)?\b)", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression kAdbDangerArgsRe(
+        R"((^|[;&|\s])(reboot(\s+(bootloader|fastboot|recovery|edl|download|sideload)\b|\s*$|;)|disable-verity\b|enable-verity\b|\bremount\b|\bsideload\b))",
+        QRegularExpression::CaseInsensitiveOption);
+    if (kMentionsAdbRe.match(cmd).hasMatch()) {
+        if (const auto am = kAdbDangerArgsRe.match(cmd); am.hasMatch()) {
+            return {"L2 硬件设备模式切换或特权调试（adb 跨段/变量调用）", am.captured(0).simplified().left(140)};
+        }
     }
 
     struct Rule {
@@ -557,12 +618,15 @@ ShellL2Match classifyHighRiskShell(const QString& cmd) {
          "L2 硬件设备模式切换或特权调试（adb reboot / root / remount）"},
         {QRegularExpression(R"(^fastboot(\.exe)?\s+(?!devices\b|getvar\b|--version\b|-h\b|--help\b)\S+)", QRegularExpression::CaseInsensitiveOption),
          "L2 硬件/Bootloader 刷写、解锁或重启指令（fastboot）"},
+        {QRegularExpression(R"(^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?\s+(oem\b|flashing\b|flash\b|erase\b|format\b|reboot\b|set_active\b|/add-driver|/install|/delete-driver|--force-drivers))", QRegularExpression::CaseInsensitiveOption),
+         "L2 变量间接调用高危硬件/驱动指令（& $var ...）"},
         {QRegularExpression(R"(^(remove-item\b[^\r\n]*-recurse|rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|del\s+/[sqf]|rmdir\s+/s|rd\s+/s|format-volume|format\s+[a-z]:|diskpart|bcdedit|shutdown\b|stop-computer|restart-computer|git\s+reset\s+--hard|git\s+clean\s+-[a-z]*f|git\s+push\s+[^\r\n]*--force|git\s+push\s+-f\b|git\s+checkout\s+--\s|clear-disk|wipe|cipher\s+/w|icacls\s+[^\r\n]*/grant|takeown\b))", QRegularExpression::CaseInsensitiveOption),
          "L2 高风险破坏性文件系统或系统控制命令"}
     };
 
+    const QHash<QString, QString> varMap = extractShellVarMap(cmd);
     for (const QString& rawSeg : splitShellStatements(cmd)) {
-        const QString norm = normalizeShellSegment(rawSeg);
+        const QString norm = normalizeShellSegment(rawSeg, varMap);
         if (norm.isEmpty()) continue;
         for (const auto& rule : kSubRules) {
             if (rule.re.match(norm).hasMatch()) {
@@ -838,7 +902,7 @@ std::vector<ToolSpecDef> CodexToolRunner::buildToolSpecs(const QSet<QString>& di
     add("computer_use",
         "Native Windows Computer Use tool for inspecting and interacting with desktop GUI applications. "
         "Read-only actions (`list_windows`, `screenshot`, `wait`) run automatically; input actions (`click`, `double_click`, "
-        "`right_click`, `move`, `drag`, `scroll`, `type`, `keypress`) control the real Windows mouse/keyboard and require approval.",
+        "`right_click`, `move`, `drag`, `scroll`, `type`, `keypress`) are blocked in Sandbox mode and run smoothly under Local Host + Auto policy (or ask for approval under Ask policy).",
         makeSchema(QJsonObject{
             {"action", QJsonObject{
                 {"type", "string"},
@@ -945,16 +1009,19 @@ ToolSafetyAssessment CodexToolRunner::assessSafety(const ToolCallRequest& call,
         if (DesktopComputerUse::isReadOnlyAction(act)) {
             out.level = ToolSafetyLevel::ReadOnly;
         } else {
-            out.level = ToolSafetyLevel::HighRisk;
             out.preview = QString("动作：%1\n窗口：%2\n参数：%3")
                               .arg(act,
                                    call.args.value("window_title").toString("全屏"),
                                    call.rawArguments.left(320));
             if (isSandbox) {
+                out.level = ToolSafetyLevel::HighRisk;
                 out.decision = ApprovalDecision::Deny;
                 out.reason = QString("当前处于「沙盒环境（工作区隔离）」，禁止直接操控本机桌面键鼠（%1）；如需本机 GUI 操控请切换为「本机环境」。").arg(act);
                 return out;
             }
+            // In Local Host mode, GUI input is interactive WorkspaceWrite (runs smoothly under `auto` without
+            // nagging on every single click/type/scroll, while respecting `ask` / `readonly` / per-tool overrides!).
+            out.level = ToolSafetyLevel::WorkspaceWrite;
             out.reason = QString("本机桌面 GUI 键鼠操控（%1）").arg(act);
         }
     } else if (n == "write_file") {

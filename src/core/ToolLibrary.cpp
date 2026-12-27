@@ -109,8 +109,8 @@ QString ToolLibrary::builtInCategory(const QString& toolName) {
 }
 
 QString ToolLibrary::builtInSafetyLevel(const QString& toolName) {
-    if (toolName == "computer_use" || toolName == "shell_command") return "high_risk";
-    if (toolName == "apply_patch" || toolName == "write_file") return "workspace_write";
+    if (toolName == "shell_command") return "high_risk";
+    if (toolName == "apply_patch" || toolName == "write_file" || toolName == "computer_use") return "workspace_write";
     return "readonly";
 }
 

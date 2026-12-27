@@ -82,15 +82,19 @@ public:
                    QWidget* parent = nullptr);
 
     AiArchitectConfig config() const;
+    QString supervisorProviderId() const;
+    QString supervisorModelOverride() const;
 
 private:
-    void reloadProviders(const QString& selectId);
+    void reloadProviders(const QString& selectId, const QString& selectSupId = {});
 
     Storage* storage_ = nullptr;
     LlmClient* llmClient_ = nullptr;
     QComboBox* driverCombo_ = nullptr;
     QComboBox* providerCombo_ = nullptr;
     QLineEdit* modelOverrideEd_ = nullptr;
+    QComboBox* supervisorProviderCombo_ = nullptr;
+    QLineEdit* supervisorModelEd_ = nullptr;
     QLineEdit* cliCmdEd_ = nullptr;
     QCheckBox* bridgeEnableChk_ = nullptr;
     QSpinBox* bridgePortSpin_ = nullptr;

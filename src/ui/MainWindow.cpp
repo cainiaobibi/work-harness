@@ -3854,6 +3854,9 @@ void MainWindow::openAiEngineDialog() {
     if (dlg.exec() == QDialog::Accepted) {
         aiConfig_ = dlg.config();
         aiConfig_.save(*storage_);
+        supervisorProviderId_ = dlg.supervisorProviderId();
+        supervisorModelOverride_ = dlg.supervisorModelOverride();
+        saveDefaultAgentSettings();
         workbench_->inspector()->setProviders(storage_->listProviders());
         restartLocalBridge();
         syncSummaries();

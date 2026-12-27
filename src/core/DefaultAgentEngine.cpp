@@ -791,7 +791,7 @@ void DefaultAgentEngine::requestNextModelTurn() {
         QString stagReason;
         const bool reactiveHit = (roundCount_ - lastSupervisorAuditRound_ >= 2) &&
                                  detectStagnationSignal(toolSteps_, stagReason);
-        const bool periodicHit = (!reactiveHit && roundCount_ >= 15 && (roundCount_ % 15 == 0) && lastSupervisorAuditRound_ < roundCount_);
+        const bool periodicHit = (!reactiveHit && roundCount_ >= 8 && (roundCount_ % 8 == 0) && lastSupervisorAuditRound_ < roundCount_);
         if (reactiveHit || periodicHit) {
             if (reactiveHit) {
                 // Zero-token automatic <graph> deadend recording so working graph never stays empty during stalls!
@@ -807,7 +807,7 @@ void DefaultAgentEngine::requestNextModelTurn() {
             lastSupervisorAuditRound_ = roundCount_;
             const QString triggerDesc = reactiveHit
                                             ? stagReason
-                                            : QString("每 15 轮定期进展巡检（已完成 %1 轮）").arg(roundCount_);
+                                            : QString("每 8 轮定期进展巡检（已完成 %1 轮）").arg(roundCount_);
             const quint64 token = runToken_;
             runSidecarSupervisorAsync(triggerDesc, [this, token, periodicHit, triggerDesc](SupervisorVerdict v) {
                 if (!running_ || token != runToken_) return;
@@ -1930,6 +1930,7 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
         const auto a7 = CodexToolRunner::assessSafety(brCall, ws, "readonly", "sandbox");
         const auto a8 = CodexToolRunner::assessSafety(cuShot, ws, "readonly", "sandbox");
         const auto a9 = CodexToolRunner::assessSafety(cuClick, ws, "auto", "local");
+        const auto a9ask = CodexToolRunner::assessSafety(cuClick, ws, "ask", "local");
         const auto a10 = CodexToolRunner::assessSafety(cuClick, ws, "readonly", "local");
         allOk &= check(sRead.decision == ApprovalDecision::Deny &&
                        sWrite.decision == ApprovalDecision::Deny &&
@@ -1944,9 +1945,10 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
                        a6.decision == ApprovalDecision::Allow &&
                        a7.decision == ApprovalDecision::Allow &&
                        a8.decision == ApprovalDecision::Allow &&
-                       a9.decision == ApprovalDecision::RequireApproval &&
+                       a9.decision == ApprovalDecision::Allow &&
+                       a9ask.decision == ApprovalDecision::RequireApproval &&
                        a10.decision == ApprovalDecision::Deny,
-                       "Safety classifier (Sandbox hard isolation vs Local Host + approval policies)");
+                       "Safety classifier (Sandbox hard isolation vs Local Host; computer_use smooth in local+auto, asks in local+ask, denied in sandbox/readonly)");
     }
 
     // 4. Test AGENTS.md discovery + 14 tool schemas + LlmClient 3-provider parser
@@ -2366,6 +2368,14 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
             ToolCallRequest{"s14", "shell_command", {{"command", "Disable-PnpDevice -InstanceId 'USB\\VID_18D1&PID_D00D\\X' -Confirm:$false"}}, {}}, ws, "auto", "local");
         const auto pWmiDisable = CodexToolRunner::assessSafety(
             ToolCallRequest{"s15", "shell_command", {{"command", "$dev = Get-WmiObject Win32_PnPEntity | Select -First 1; $dev.Disable()"}}, {}}, ws, "auto", "local");
+        const auto pVarFbUnlock = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s16", "shell_command", {{"command", "$fb = 'E:\\刷机\\miflash_unlock\\fastboot.exe'; & $fb oem unlock"}}, {}}, ws, "auto", "local");
+        const auto pVarFbReboot = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s17", "shell_command", {{"command", "$fb = 'E:\\刷机\\miflash_unlock\\fastboot.exe'; & $fb reboot bootloader"}}, {}}, ws, "auto", "local");
+        const auto pVarAdbReboot = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s18", "shell_command", {{"command", "$a = (Get-Command adb).Source; & $a reboot bootloader"}}, {}}, ws, "auto", "local");
+        const auto pVarFbSafe = CodexToolRunner::assessSafety(
+            ToolCallRequest{"s19", "shell_command", {{"command", "$fb = 'E:\\刷机\\miflash_unlock\\fastboot.exe'; & $fb devices"}}, {}}, ws, "auto", "local");
         allOk &= check(pRunAs.level == ToolSafetyLevel::HighRisk && pRunAs.decision == ApprovalDecision::RequireApproval &&
                        pHklm.level == ToolSafetyLevel::HighRisk && pHklm.decision == ApprovalDecision::RequireApproval &&
                        pDriver.level == ToolSafetyLevel::HighRisk && pDriver.decision == ApprovalDecision::RequireApproval &&
@@ -2378,10 +2388,14 @@ bool DefaultAgentEngine::runSelfTest(QString& reportOut) {
                        pEncPs.level == ToolSafetyLevel::HighRisk && pEncPs.decision == ApprovalDecision::RequireApproval &&
                        pDisablePnp.level == ToolSafetyLevel::HighRisk && pDisablePnp.decision == ApprovalDecision::RequireApproval &&
                        pWmiDisable.level == ToolSafetyLevel::HighRisk && pWmiDisable.decision == ApprovalDecision::RequireApproval &&
+                       pVarFbUnlock.level == ToolSafetyLevel::HighRisk && pVarFbUnlock.decision == ApprovalDecision::RequireApproval &&
+                       pVarFbReboot.level == ToolSafetyLevel::HighRisk && pVarFbReboot.decision == ApprovalDecision::RequireApproval &&
+                       pVarAdbReboot.level == ToolSafetyLevel::HighRisk && pVarAdbReboot.decision == ApprovalDecision::RequireApproval &&
+                       pVarFbSafe.level != ToolSafetyLevel::HighRisk && pVarFbSafe.decision == ApprovalDecision::Allow &&
                        pL0Adb.level == ToolSafetyLevel::ReadOnly && pL0Adb.decision == ApprovalDecision::Allow &&
                        pL0Prop.level == ToolSafetyLevel::ReadOnly && pL0Prop.decision == ApprovalDecision::Allow &&
                        pL0Fb.level == ToolSafetyLevel::ReadOnly && pL0Fb.decision == ApprovalDecision::Allow,
-                       "Security L0/L1/L2 compound classifier: catches Disable-PnpDevice, WMI .Disable(), & quoted-path adb reboot / fastboot oem / -EncodedCommand / RunAs / HKLM / drivers; allows L0 reads");
+                       "Security L0/L1/L2 compound & variable-indirect classifier: catches $fb oem unlock / $fb reboot / $a reboot / Disable-PnpDevice / WMI .Disable() / RunAs / HKLM / drivers; allows $fb devices & L0 reads");
 
         // 9b. Semantic Stagnation Detector (catches early 2-of-4 timeouts, PowerShell exit_code=0 soft errors & FB1..FB5 spin!)
         std::vector<StepRecord> earlyTimeoutSteps;

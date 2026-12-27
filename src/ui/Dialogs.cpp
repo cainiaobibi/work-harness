@@ -409,18 +409,29 @@ AiEngineDialog::AiEngineDialog(Storage* storage,
     manageProvBtn->setCursor(Qt::PointingHandCursor);
     connect(manageProvBtn, &QPushButton::clicked, this, [this]() {
         const QString curId = providerCombo_->currentData().toString();
+        const QString curSupId = supervisorProviderCombo_ ? supervisorProviderCombo_->currentData().toString() : QString();
         ProvidersDialog dlg(storage_, llmClient_, this);
         dlg.exec();
-        reloadProviders(curId);
+        reloadProviders(curId, curSupId);
     });
     provRow->addWidget(providerCombo_, 1);
     provRow->addWidget(manageProvBtn);
     form->addRow("API 提供商", provRowW);
-    reloadProviders(currentCfg.providerId);
 
     modelOverrideEd_ = new QLineEdit(currentCfg.modelOverride, this);
     modelOverrideEd_->setPlaceholderText("留空使用默认模型（建议用强推理模型，如 deepseek-reasoner / claude / gemini）");
     form->addRow("编排模型覆盖", modelOverrideEd_);
+
+    supervisorProviderCombo_ = new QComboBox(this);
+    form->addRow("旁侧监工提供商", supervisorProviderCombo_);
+
+    const QString initSupProv = storage_ ? storage_->getSetting("default_agent_supervisor_provider", "").trimmed() : QString();
+    const QString initSupModel = storage_ ? storage_->getSetting("default_agent_supervisor_model", "").trimmed() : QString();
+    supervisorModelEd_ = new QLineEdit(initSupModel, this);
+    supervisorModelEd_->setPlaceholderText("可选：为旁侧监工指定更强推理模型（留空则用上方所选提供商的默认模型）");
+    form->addRow("旁侧监工模型覆盖", supervisorModelEd_);
+
+    reloadProviders(currentCfg.providerId, initSupProv);
 
     cliCmdEd_ = new QLineEdit(currentCfg.cliCommand, this);
     cliCmdEd_->setPlaceholderText("如：codex exec --skip-git-repo-check - 或 claude -p");
@@ -478,7 +489,7 @@ AiEngineDialog::AiEngineDialog(Storage* storage,
     cmdPreview->setReadOnly(true);
     cmdPreview->setFixedHeight(76);
     const QString mcpSnippet = QString(
-        "# HTTP 接口: http://127.0.0.1:%1/api/{health,workflow,workflow/apply,audit,runs/latest,workflow/run}\n"
+        "# 全功能 31 工具 HTTP/MCP 控制面: http://127.0.0.1:%1/api/{health,ui,settings,projects,threads,workflows,tools,providers}\n"
         "# MCP (stdio) 接入命令:\n"
         "python \"%2\" --mcp --port %1"
     ).arg(currentCfg.bridgePort).arg(bridgeScriptPath);
@@ -513,18 +524,39 @@ AiEngineDialog::AiEngineDialog(Storage* storage,
     root->addLayout(foot);
 }
 
-void AiEngineDialog::reloadProviders(const QString& selectId) {
+void AiEngineDialog::reloadProviders(const QString& selectId, const QString& selectSupId) {
     providerCombo_->clear();
     providerCombo_->addItem("自动使用默认模型 API", "");
     int selIdx = 0;
+
+    if (supervisorProviderCombo_) {
+        supervisorProviderCombo_->clear();
+        supervisorProviderCombo_->addItem("跟随主模型（默认）", "");
+    }
+    int selSupIdx = 0;
+
     if (storage_) {
         const auto list = storage_->listProviders();
         for (const auto& p : list) {
-            providerCombo_->addItem(QString("%1 (%2)").arg(p.name, p.defaultModel), p.id);
+            const QString lbl = QString("%1 (%2)").arg(p.name, p.defaultModel);
+            providerCombo_->addItem(lbl, p.id);
             if (!selectId.isEmpty() && p.id == selectId) selIdx = providerCombo_->count() - 1;
+            if (supervisorProviderCombo_) {
+                supervisorProviderCombo_->addItem(lbl, p.id);
+                if (!selectSupId.isEmpty() && p.id == selectSupId) selSupIdx = supervisorProviderCombo_->count() - 1;
+            }
         }
     }
     providerCombo_->setCurrentIndex(selIdx);
+    if (supervisorProviderCombo_) supervisorProviderCombo_->setCurrentIndex(selSupIdx);
+}
+
+QString AiEngineDialog::supervisorProviderId() const {
+    return supervisorProviderCombo_ ? supervisorProviderCombo_->currentData().toString().trimmed() : QString();
+}
+
+QString AiEngineDialog::supervisorModelOverride() const {
+    return supervisorModelEd_ ? supervisorModelEd_->text().trimmed() : QString();
 }
 
 AiArchitectConfig AiEngineDialog::config() const {
