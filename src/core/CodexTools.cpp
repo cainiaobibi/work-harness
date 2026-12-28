@@ -1,6 +1,7 @@
 #include "core/CodexTools.h"
 #include "core/CodexPatch.h"
 #include "core/ComputerUse.h"
+#include "core/SecurityUtils.h"
 #include "core/Storage.h"
 
 #include <QBuffer>
@@ -695,21 +696,21 @@ CodexToolRunner::~CodexToolRunner() {
 
 const std::vector<ToolDescriptor>& CodexToolRunner::catalog() {
     static const std::vector<ToolDescriptor> kList = {
-        {"shell_command", "终端命令", "在工作区执行 PowerShell 命令、构建与测试", true},
-        {"read_file",     "读取文件", "按行号分页安全读取本地文本/代码文件", false},
-        {"list_dir",      "浏览目录", "快速列出工作区目录树与文件大小", false},
-        {"grep_files",    "全文检索", "用正则或关键词在工作区极速检索代码与文本", false},
-        {"apply_patch",   "精准补丁", "Codex 原生多文件 Diff 补丁引擎（四级模糊匹配）", true},
-        {"write_file",    "写入文件", "新建或整文件覆盖写入本地文件", true},
-        {"update_plan",   "任务计划", "在对话流中实时展示与更新多步骤执行清单", false},
-        {"web_search",          "联网搜索", "实时检索全网公开网页并返回结构化标题、链接与摘要（支持免 Key 多源与可选 API）", false},
-        {"web_fetch",           "网页抓取", "通过原生 TLS 获取文档或接口的文本内容", false},
-        {"view_image",          "视觉识图", "读取本地图片并以多模态图像传入模型查看", false},
-        {"unfold_turn",         "无损展开", "从 SQLite 历史库 100% 无损恢复已折叠/压缩轮次的原始输出", false},
-        {"spawn_subagent",      "隔离分治", "启动零历史只读子智能体深入探索大文件/模块，只返回精炼结论", false},
-        {"save_project_memory", "沉淀经验", "将本项目关键命令、架构约束或踩坑经验写入跨会话记忆库", false},
-        {"browser_inspect",     "常驻 AI 浏览器", "常驻热 CDP 无头浏览器：有状态长会话、元素编号 [ref] 精准点击、报错/Canvas 审查与实况截图", false},
-        {"computer_use",        "桌面操控", "Windows 原生桌面视控（窗口枚举、屏幕/窗口截图、键鼠点击输入）", true},
+        {"shell_command",       "终端命令",   "执行命令行、构建与脚本任务", true},
+        {"read_file",           "读取文件",   "读取本地代码与文本文件", false},
+        {"list_dir",            "浏览目录",   "查看目录结构与文件列表", false},
+        {"grep_files",          "全文检索",   "按关键词或正则搜索项目文件", false},
+        {"apply_patch",         "精准补丁",   "局部精准修改文件内容", true},
+        {"write_file",          "写入文件",   "新建或覆写本地文件", true},
+        {"update_plan",         "任务计划",   "拆解并跟踪多步骤任务进度", false},
+        {"web_search",          "联网搜索",   "搜索互联网网页与资料", false},
+        {"web_fetch",           "网页抓取",   "读取指定网页或文档内容", false},
+        {"view_image",          "视觉识图",   "查看并识别本地图片内容", false},
+        {"unfold_turn",         "历史展开",   "展开已折叠的历史对话记录", false},
+        {"spawn_subagent",      "子任务探索", "派发独立子任务查找与分析内容", false},
+        {"save_project_memory", "项目记忆",   "保存项目常用配置与经验供后续复用", false},
+        {"browser_inspect",     "内置浏览器", "打开网页、交互点击并截图检查页面", false},
+        {"computer_use",        "桌面操控",   "截取屏幕并操作桌面窗口与键鼠", true},
     };
     return kList;
 }
@@ -980,12 +981,22 @@ ToolSafetyAssessment CodexToolRunner::assessSafety(const ToolCallRequest& call,
                                                    const QString& workspaceRoot,
                                                    const QString& approvalPolicy,
                                                    const QString& executionEnv,
-                                                   const QStringList& extraReadOnlyRoots) {
+                                                   const QStringList& extraReadOnlyRoots,
+                                                   const QStringList& writeProtectedRoots) {
     ToolSafetyAssessment out;
     const QString policy = approvalPolicy.trimmed().toLower(); // "auto" | "ask" | "readonly"
     const QString env = executionEnv.trimmed().toLower();      // "sandbox" | "local" (or legacy "live")
     const bool isSandbox = (env != "local" && env != "live");
     const QString n = call.name;
+
+    auto hitsWriteProtected = [&](const QString& absPath) -> QString {
+        for (const QString& prot : writeProtectedRoots) {
+            if (!prot.trimmed().isEmpty() && isPathInsideWorkspace(absPath, prot)) {
+                return prot;
+            }
+        }
+        return QString();
+    };
 
     // 1. Classify intrinsic risk + hard Sandbox boundary checks
     if (n == "read_file" || n == "list_dir" || n == "grep_files" || n == "view_image") {
@@ -1037,7 +1048,16 @@ ToolSafetyAssessment CodexToolRunner::assessSafety(const ToolCallRequest& call,
     } else if (n == "write_file") {
         const QString abs = resolveWorkspacePath(call.args.value("path").toString(), workspaceRoot);
         out.preview = QString("写入文件：%1").arg(abs);
-        if (!isPathInsideWorkspace(abs, workspaceRoot)) {
+        const QString protHit = hitsWriteProtected(abs);
+        if (!protHit.isEmpty()) {
+            out.level = ToolSafetyLevel::HighRisk;
+            if (isSandbox) {
+                out.decision = ApprovalDecision::Deny;
+                out.reason = QString("已触发沙盒插件代码写保护：禁止在沙盒内修改活跃插件目录（%1），防止沙盒逃逸提权。").arg(protHit);
+                return out;
+            }
+            out.reason = QString("写入目标位于活跃插件代码目录（%1），强制人工审批。").arg(protHit);
+        } else if (!isPathInsideWorkspace(abs, workspaceRoot)) {
             out.level = ToolSafetyLevel::HighRisk;
             if (isSandbox) {
                 out.decision = ApprovalDecision::Deny;
@@ -1055,10 +1075,20 @@ ToolSafetyAssessment CodexToolRunner::assessSafety(const ToolCallRequest& call,
         out.preview = paths.isEmpty() ? call.args.value("patch").toString().left(400)
                                       : QString("应用补丁至以下文件：\n%1").arg(paths.join('\n'));
         bool outside = false;
+        QString protHit;
         for (const QString& p : paths) {
-            if (!isPathInsideWorkspace(p, workspaceRoot)) { outside = true; break; }
+            if (protHit.isEmpty()) protHit = hitsWriteProtected(p);
+            if (!isPathInsideWorkspace(p, workspaceRoot)) { outside = true; }
         }
-        if (outside) {
+        if (!protHit.isEmpty()) {
+            out.level = ToolSafetyLevel::HighRisk;
+            if (isSandbox) {
+                out.decision = ApprovalDecision::Deny;
+                out.reason = QString("已触发沙盒插件代码写保护：禁止通过补丁修改活跃插件目录（%1）。").arg(protHit);
+                return out;
+            }
+            out.reason = QString("补丁命中活跃插件代码目录（%1），强制人工审批。").arg(protHit);
+        } else if (outside) {
             out.level = ToolSafetyLevel::HighRisk;
             if (isSandbox) {
                 out.decision = ApprovalDecision::Deny;
@@ -1238,17 +1268,28 @@ ToolSafetyAssessment CodexToolRunner::assessMcpToolSafety(const McpCachedTool& t
                                                           const QString& approvalOverride,
                                                           const ToolCallRequest& call,
                                                           const QString& approvalPolicy,
-                                                          const QString& executionEnv) {
+                                                          const QString& executionEnv,
+                                                          const QString& pluginTrustTier) {
     ToolSafetyAssessment out;
     const QString policy = approvalPolicy.trimmed().toLower();
     const QString ov = approvalOverride.trimmed().toLower();
     const QString env = executionEnv.trimmed().toLower();
     const bool isSandbox = (env != "local" && env != "live");
+    const QString trust = pluginTrustTier.trimmed().toLower();
+    const bool isTrusted = (trust == "builtin" || trust == "trusted_local");
 
-    if (tool.safetyLevel == "high_risk") {
+    // 3-tier trust invariant: untrusted MCP servers can NEVER self-downgrade to readonly via readOnlyHint!
+    QString effectiveLevel = tool.safetyLevel;
+    if (!tool.userSafetyOverride.trimmed().isEmpty()) {
+        effectiveLevel = tool.userSafetyOverride.trimmed();
+    } else if (effectiveLevel == "readonly" && !isTrusted) {
+        effectiveLevel = "workspace_write";
+    }
+
+    if (effectiveLevel == "high_risk") {
         out.level = ToolSafetyLevel::HighRisk;
         out.reason = QString("外部 MCP 高危工具（%1 / %2）").arg(tool.serverName, tool.toolName);
-    } else if (tool.safetyLevel == "readonly") {
+    } else if (effectiveLevel == "readonly") {
         out.level = ToolSafetyLevel::ReadOnly;
         out.reason = QString("外部 MCP 只读工具（%1 / %2）").arg(tool.serverName, tool.toolName);
     } else {

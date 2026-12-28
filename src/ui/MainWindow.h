@@ -9,6 +9,7 @@
 #include "core/Storage.h"
 #include "ui/AgentStorePage.h"
 #include "ui/AiCopilotPane.h"
+#include "ui/PluginsPage.h"
 #include "ui/SidebarPanel.h"
 #include "ui/Theme.h"
 #include "ui/ToolLibraryPage.h"
@@ -70,6 +71,8 @@ private:
     void setAgentStoreOpen(bool open);
     void openToolLibrary();
     void setToolLibraryOpen(bool open);
+    void openPluginsPage(const QString& focusPluginId = {});
+    void setPluginsPageOpen(bool open, const QString& focusPluginId = {});
     void reloadDisabledToolsFromLibrary();
 
     // Projects & Threads
@@ -169,6 +172,7 @@ private:
     WorkbenchPane* workbench_ = nullptr;
     AgentStorePage* agentStore_ = nullptr;
     ToolLibraryPage* toolLibrary_ = nullptr;
+    PluginsPage* pluginsPage_ = nullptr;
 
     ProjectRecord activeProject_;
     ThreadRecord activeThread_;

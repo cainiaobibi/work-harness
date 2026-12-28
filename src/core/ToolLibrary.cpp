@@ -1,6 +1,7 @@
 #include "core/ToolLibrary.h"
 #include "core/CodexTools.h"
 #include "core/McpClient.h"
+#include "core/PluginManager.h"
 #include "ui/Dialogs.h"
 
 #include <QJsonArray>
@@ -411,8 +412,11 @@ std::vector<ManagedToolItem> ToolLibrary::listAllItems(Storage* storage,
         // 3. Configured MCP connectors + their cached executable tools (100% zero-preload on-demand!)
         const auto mcpServers = McpClientManager::loadServers(storage);
         QHash<QString, McpServerConfig> mcpById;
+        QHash<QString, bool> mcpEffectiveEnabled;
         for (const auto& m : mcpServers) {
             mcpById.insert(m.id, m);
+            const bool effEnabled = McpClientManager::isServerEffectivelyEnabled(storage, m);
+            mcpEffectiveEnabled.insert(m.id, effEnabled);
             ManagedToolItem item;
             item.id = m.id;
             item.name = m.name;
@@ -422,7 +426,7 @@ std::vector<ManagedToolItem> ToolLibrary::listAllItems(Storage* storage,
             item.category = "mcp";
             item.tags = {"mcp", "connector", "连接器", m.transport, m.name};
             item.safetyLevel = "workspace_write";
-            item.enabled = m.enabled;
+            item.enabled = effEnabled;
             item.alwaysLoaded = false;
             item.approvalOverride = m.approvalOverride;
             item.detailPathOrTarget = m.commandOrUrl + (m.args.isEmpty() ? QString() : (" " + m.args));
@@ -447,7 +451,7 @@ std::vector<ManagedToolItem> ToolLibrary::listAllItems(Storage* storage,
                 if (part.size() >= 2) item.tags << part;
             }
             item.safetyLevel = mt.safetyLevel;
-            item.enabled = srv.enabled;
+            item.enabled = mcpEffectiveEnabled.value(mt.serverId, false);
             item.alwaysLoaded = false; // Zero-preload: even 234 REA tools cost 0 tokens until search_tools activates them!
             item.approvalOverride = srv.approvalOverride;
             const auto u = usage.value(mt.qualifiedName);
@@ -467,19 +471,20 @@ std::vector<ManagedToolItem> ToolLibrary::listAllItems(Storage* storage,
         }
     }
 
-    // 4. Discovered local SKILL.md workflows
-    if (!workspaceRoot.isEmpty() || !dataDir.isEmpty()) {
-        for (const auto& sk : discoverAvailableSkills(workspaceRoot, dataDir)) {
+    // 4. Unified authoritative Skill discovery (respects PluginManager enable/disable & deduplication!)
+    if (!workspaceRoot.isEmpty() || !dataDir.isEmpty() || storage != nullptr) {
+        for (const auto& sk : PluginManager::discoverEffectiveSkills(storage, workspaceRoot, dataDir, true)) {
             ManagedToolItem item;
             item.id = sk.filePath;
             item.name = sk.name;
-            item.titleZh = sk.name;
+            item.titleZh = sk.pluginName.isEmpty() ? sk.name : QString("%1 · %2").arg(sk.pluginName, sk.name);
             item.description = sk.description.trimmed().isEmpty() ? sk.filePath : sk.description.trimmed();
             item.sourceKind = "skill";
             item.category = "skill";
             item.tags = {"skill", "技能", sk.source, sk.name};
+            if (!sk.pluginSlug.isEmpty()) item.tags << sk.pluginSlug << sk.pluginName;
             item.safetyLevel = "readonly";
-            item.enabled = true;
+            item.enabled = sk.enabled;
             item.alwaysLoaded = false;
             item.detailPathOrTarget = sk.filePath;
             out.push_back(std::move(item));
@@ -662,7 +667,9 @@ std::optional<McpCachedTool> ToolLibrary::resolveMcpTool(Storage* storage, const
     const auto servers = McpClientManager::loadServers(storage);
     QSet<QString> enabledIds;
     for (const auto& s : servers) {
-        if (s.enabled && s.approvalOverride != "deny") enabledIds.insert(s.id);
+        if (McpClientManager::isServerEffectivelyEnabled(storage, s) && s.approvalOverride != "deny") {
+            enabledIds.insert(s.id);
+        }
     }
     for (const auto& t : McpClientManager::loadCachedTools(storage)) {
         if (t.qualifiedName == qualifiedName && enabledIds.contains(t.serverId)) {

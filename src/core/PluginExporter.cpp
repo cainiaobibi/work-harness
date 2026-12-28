@@ -56,15 +56,20 @@ std::vector<CompiledFile> compileWorkflowToPlugin(const WorkflowRecord& workflow
 
     std::vector<CompiledFile> files;
 
-    // 1. plugin.json
+    // 1. plugin.json (Manifest v1 + Antigravity compatible for 100% lossless round-trip!)
     {
         QJsonArray agentArr;
         for (const auto& a : agents) agentArr.append(a.slug);
         const QJsonObject pj{
+            {"schema_version", 1},
+            {"id", wfSlug},
             {"name", wfSlug},
+            {"displayName", wfName},
             {"version", "1.0.0"},
             {"description", wfDesc},
             {"generated_by", "AgentFlow Native C++ Harness"},
+            {"skills_dir", "skills"},
+            {"workflows_dir", "workflows"},
             {"agents", agentArr}
         };
         files.push_back({"plugin.json", QString::fromUtf8(QJsonDocument(pj).toJson(QJsonDocument::Indented))});
@@ -156,15 +161,18 @@ std::vector<CompiledFile> compileWorkflowToPlugin(const WorkflowRecord& workflow
         files.push_back({QString("skills/%1/SKILL.md").arg(wfSlug), sl.join('\n') + "\n"});
     }
 
-    // 5. workflow.json (lossless graph backup)
+    // 5. workflows/<wfSlug>.json (Manifest v1 standard) + root workflow.json (backward compatibility)
     {
         const QJsonObject wfJson{
+            {"key", wfSlug},
             {"id", workflow.id},
             {"name", wfName},
             {"description", wfDesc},
             {"graph", workflow.graph.toJson()}
         };
-        files.push_back({"workflow.json", QString::fromUtf8(QJsonDocument(wfJson).toJson(QJsonDocument::Indented))});
+        const QString wfText = QString::fromUtf8(QJsonDocument(wfJson).toJson(QJsonDocument::Indented));
+        files.push_back({QString("workflows/%1.json").arg(wfSlug), wfText});
+        files.push_back({"workflow.json", wfText});
     }
 
     return files;

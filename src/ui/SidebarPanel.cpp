@@ -139,6 +139,13 @@ SidebarPanel::SidebarPanel(QWidget* parent) : QWidget(parent) {
     connect(toolLibraryBtn_, &QPushButton::clicked, this, &SidebarPanel::openToolLibraryRequested);
     nl->addWidget(toolLibraryBtn_);
 
+    pluginsBtn_ = new QPushButton("  插件", navBox);
+    pluginsBtn_->setFixedHeight(32);
+    pluginsBtn_->setCursor(Qt::PointingHandCursor);
+    pluginsBtn_->setToolTip("插件目录：安装、配置、信任与启停完整领域插件（含本地数据库/MCP、技能与预设智能体画布）");
+    connect(pluginsBtn_, &QPushButton::clicked, this, &SidebarPanel::openPluginsRequested);
+    nl->addWidget(pluginsBtn_);
+
     engineBtn_ = new QPushButton("  模型与引擎", navBox);
     engineBtn_->setFixedHeight(32);
     engineBtn_->setCursor(Qt::PointingHandCursor);
@@ -212,7 +219,7 @@ SidebarPanel::SidebarPanel(QWidget* parent) : QWidget(parent) {
     abl->setContentsMargins(8, 5, 8, 5);
     abl->setSpacing(8);
 
-    accountAvatarLbl_ = new QLabel("云", accountBtn_);
+    accountAvatarLbl_ = new QLabel(accountBtn_);
     accountAvatarLbl_->setFixedSize(28, 28);
     accountAvatarLbl_->setAlignment(Qt::AlignCenter);
     accountAvatarLbl_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
@@ -221,9 +228,9 @@ SidebarPanel::SidebarPanel(QWidget* parent) : QWidget(parent) {
     auto* txtCol = new QVBoxLayout();
     txtCol->setContentsMargins(0, 0, 0, 0);
     txtCol->setSpacing(1);
-    accountNameLbl_ = new QLabel("登录 / 云同步", accountBtn_);
+    accountNameLbl_ = new QLabel("登录账号", accountBtn_);
     accountNameLbl_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    accountSubLbl_ = new QLabel("备份智能体、工具与配置", accountBtn_);
+    accountSubLbl_ = new QLabel("未登录", accountBtn_);
     accountSubLbl_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
     txtCol->addWidget(accountNameLbl_);
     txtCol->addWidget(accountSubLbl_);
@@ -280,14 +287,20 @@ void SidebarPanel::setCloudAccountSummary(bool loggedIn, const QString& displayN
     cloudName_ = displayName;
     cloudSub_ = subtitle;
     if (accountNameLbl_) {
-        accountNameLbl_->setText(loggedIn ? (displayName.isEmpty() ? QString("已登录") : displayName) : QString("登录 / 云同步"));
+        accountNameLbl_->setText(loggedIn ? (displayName.isEmpty() ? QString("已登录") : displayName) : QString("登录账号"));
     }
     if (accountSubLbl_) {
-        accountSubLbl_->setText(subtitle.isEmpty() ? (loggedIn ? QString("点击管理云端同步") : QString("备份智能体、工具与配置")) : subtitle);
+        accountSubLbl_->setText(subtitle.isEmpty() ? (loggedIn ? QString("已登录") : QString("未登录")) : subtitle);
     }
     if (accountAvatarLbl_) {
-        const QString ch = loggedIn ? (displayName.trimmed().isEmpty() ? QString("U") : displayName.trimmed().left(1).toUpper()) : QString("云");
-        accountAvatarLbl_->setText(ch);
+        if (cloudLoggedIn_) {
+            const QString ch = displayName.trimmed().isEmpty() ? QString("U") : displayName.trimmed().left(1).toUpper();
+            accountAvatarLbl_->setPixmap(QPixmap());
+            accountAvatarLbl_->setText(ch);
+        } else {
+            accountAvatarLbl_->setText("");
+            accountAvatarLbl_->setPixmap(renderVectorPixmap(IconId::UserCheck, 14, theme_.inkSecondary, 1.65));
+        }
     }
     applyThemeStyles();
 }
@@ -338,6 +351,9 @@ void SidebarPanel::applyThemeStyles() {
     toolLibraryBtn_->setIcon(renderVectorIcon(IconId::Wrench, activeNavPage_ == "tools" ? th.inkPrimary : th.inkSecondary, 14));
     toolLibraryBtn_->setStyleSheet(activeNavPage_ == "tools" ? navActiveQss : navQss);
 
+    pluginsBtn_->setIcon(renderVectorIcon(IconId::Blocks, activeNavPage_ == "plugins" ? th.inkPrimary : th.inkSecondary, 14));
+    pluginsBtn_->setStyleSheet(activeNavPage_ == "plugins" ? navActiveQss : navQss);
+
     engineBtn_->setIcon(renderVectorIcon(IconId::Sliders, th.inkSecondary, 14));
     engineBtn_->setStyleSheet(navQss);
 
@@ -354,9 +370,14 @@ void SidebarPanel::applyThemeStyles() {
     }
     if (accountAvatarLbl_) {
         accountAvatarLbl_->setStyleSheet(QString(
-            "background:%1; color:%2; border:none; border-radius:14px; font-size:12px; font-weight:700;"
-        ).arg(cloudLoggedIn_ ? th.primaryBtnBg.name() : th.surfaceHover.name(),
-              cloudLoggedIn_ ? th.primaryBtnFg.name() : th.inkSecondary.name()));
+            "background:%1; color:%2; border:1px solid %3; border-radius:14px; font-size:12px; font-weight:700;"
+        ).arg(cloudLoggedIn_ ? th.primaryBtnBg.name() : th.surfaceSubtle.name(),
+              cloudLoggedIn_ ? th.primaryBtnFg.name() : th.inkSecondary.name(),
+              cloudLoggedIn_ ? th.primaryBtnBg.name() : th.border.name()));
+        if (!cloudLoggedIn_) {
+            accountAvatarLbl_->setText("");
+            accountAvatarLbl_->setPixmap(renderVectorPixmap(IconId::UserCheck, 14, th.inkSecondary, 1.65));
+        }
     }
     if (accountNameLbl_) {
         accountNameLbl_->setStyleSheet(QString("font-size:12px; font-weight:600; color:%1; background:transparent;").arg(th.inkPrimary.name()));

@@ -145,6 +145,73 @@ static NodeSpec parseHydratedNode(const QJsonObject& obj, const WorkflowGraph& b
     if (obj.contains("transformTemplate")) n.transformTemplate = obj.value("transformTemplate").toString();
     if (obj.contains("gatePrompt")) n.gatePrompt = obj.value("gatePrompt").toString();
     if (obj.contains("sandboxAutoApprove")) n.sandboxAutoApprove = obj.value("sandboxAutoApprove").toBool();
+    if (obj.contains("outputExpectJson") || obj.contains("output_expect_json")) {
+        n.outputExpectJson = obj.value("outputExpectJson").toBool(obj.value("output_expect_json").toBool());
+    }
+    if (obj.contains("outputVar") || obj.contains("output_var")) {
+        n.outputVar = obj.value("outputVar").toString(obj.value("output_var").toString()).trimmed();
+    }
+    if (obj.contains("enableTools") || obj.contains("enable_tools")) {
+        n.enableTools = obj.value("enableTools").toBool(obj.value("enable_tools").toBool());
+    }
+    if (obj.contains("toolScopeMode") || obj.contains("tool_scope_mode")) {
+        n.toolScopeMode = obj.value("toolScopeMode").toString(obj.value("tool_scope_mode").toString("none"));
+    }
+    if (obj.contains("allowedPlugins") || obj.contains("allowed_plugins")) {
+        n.allowedPlugins.clear();
+        const QJsonArray arr = obj.contains("allowedPlugins") ? obj.value("allowedPlugins").toArray() : obj.value("allowed_plugins").toArray();
+        for (const auto& av : arr) if (!av.toString().trimmed().isEmpty()) n.allowedPlugins << av.toString().trimmed();
+    }
+    if (obj.contains("allowedTools") || obj.contains("allowed_tools")) {
+        n.allowedTools.clear();
+        const QJsonArray arr = obj.contains("allowedTools") ? obj.value("allowedTools").toArray() : obj.value("allowed_tools").toArray();
+        for (const auto& av : arr) {
+            if (av.isObject()) { ToolRef tr = ToolRef::fromJson(av.toObject()); if (!tr.isEmpty()) n.allowedTools.push_back(std::move(tr)); }
+            else if (av.isString() && !av.toString().trimmed().isEmpty()) {
+                ToolRef tr; tr.toolName = av.toString().trimmed(); tr.kind = tr.toolName.startsWith("mcp__") ? "mcp" : "builtin";
+                n.allowedTools.push_back(std::move(tr));
+            }
+        }
+    }
+    if (obj.contains("maxToolRounds") || obj.contains("max_tool_rounds")) {
+        n.maxToolRounds = qBound(1, obj.value("maxToolRounds").toInt(obj.value("max_tool_rounds").toInt(8)), 30);
+    }
+    if (obj.contains("readOnlyToolsOnly") || obj.contains("read_only_tools_only")) {
+        n.readOnlyToolsOnly = obj.value("readOnlyToolsOnly").toBool(obj.value("read_only_tools_only").toBool(n.type == NodeType::Critic));
+    }
+    if (obj.contains("loopJoinSeparator") || obj.contains("loop_join_separator")) {
+        n.loopJoinSeparator = obj.contains("loopJoinSeparator") ? obj.value("loopJoinSeparator").toString("\n\n") : obj.value("loop_join_separator").toString("\n\n");
+    }
+    if (obj.contains("targetToolRef") || obj.contains("target_tool_ref")) {
+        const QJsonObject ro = obj.contains("targetToolRef") ? obj.value("targetToolRef").toObject() : obj.value("target_tool_ref").toObject();
+        n.targetToolRef = ToolRef::fromJson(ro);
+    }
+    if (obj.contains("targetToolName") || obj.contains("target_tool_name")) {
+        n.targetToolName = obj.value("targetToolName").toString(obj.value("target_tool_name").toString()).trimmed();
+    }
+    if (obj.contains("toolArgsTemplate") || obj.contains("tool_args_template")) {
+        n.toolArgsTemplate = obj.value("toolArgsTemplate").toString(obj.value("tool_args_template").toString("{}"));
+    }
+    if (obj.contains("toolTimeoutMs") || obj.contains("tool_timeout_ms")) {
+        n.toolTimeoutMs = qBound(3000, obj.value("toolTimeoutMs").toInt(obj.value("tool_timeout_ms").toInt(60000)), 180000);
+    }
+    if (obj.contains("onToolError") || obj.contains("on_tool_error")) {
+        n.onToolError = obj.value("onToolError").toString(obj.value("on_tool_error").toString("route_fail"));
+    }
+    if (obj.contains("outputBinding") || obj.contains("output_binding")) {
+        n.outputBinding = obj.value("outputBinding").toString(obj.value("output_binding").toString("attach_var_preserve_deliverable"));
+    }
+    if (obj.contains("resultCheck") || obj.contains("result_check")) {
+        n.resultCheck = obj.value("resultCheck").toString(obj.value("result_check").toString("auto_semantic"));
+    }
+    if (obj.contains("successPath") || obj.contains("success_path")) {
+        n.successPath = obj.value("successPath").toString(obj.value("success_path").toString()).trimmed();
+    }
+    if (obj.contains("inputFields") || obj.contains("input_fields")) {
+        n.inputFields.clear();
+        const QJsonArray arr = obj.contains("inputFields") ? obj.value("inputFields").toArray() : obj.value("input_fields").toArray();
+        for (const auto& fv : arr) if (fv.isObject()) n.inputFields.push_back(StartInputField::fromJson(fv.toObject()));
+    }
 
     if (obj.contains("blocks") && obj.value("blocks").isArray()) {
         n.blocks.clear();
@@ -471,7 +538,7 @@ WorkflowGraph AiArchitect::applyGraphPatch(const WorkflowGraph& current, const G
 
 // ==================== 0-Token Static Quality Audit & Instant Auto-Fix ====================
 
-StaticAuditReport AiArchitect::runStaticAudit(const WorkflowGraph& graph) {
+StaticAuditReport AiArchitect::runStaticAudit(const WorkflowGraph& graph, const AuditEnvironmentContext* envCtx) {
     StaticAuditReport rep;
     int penalty = 0;
 
@@ -545,6 +612,82 @@ StaticAuditReport AiArchitect::runStaticAudit(const WorkflowGraph& graph) {
                          QString("审校红队未开零历史隔离：%1").arg(n.label),
                          "如果红队带着上游历史草稿记忆审校，很容易产生盲点与放水。",
                          "开启该红队节点的 zeroHistory（零历史隔离）。", 9);
+            }
+            if (n.type == NodeType::Critic && n.enableTools && !n.readOnlyToolsOnly) {
+                addIssue("warn", "firewall", n.id, "",
+                         QString("红队挂载了非只读工具：%1").arg(n.label),
+                         "零历史红队审校节点不应拥有写入或修改数据库/文件的工具权限。",
+                         "勾选 readOnlyToolsOnly（仅只读工具）守住盲审边界。", 12);
+            }
+            if (n.zeroHistory && !n.userPromptTemplate.trimmed().isEmpty()) {
+                static const QRegularExpression reVarRef(R"(\{\{\s*(?:vars|nodes)\.([A-Za-z0-9_\-]+))");
+                QSet<QString> allowedKeys;
+                for (const auto& w : graph.wires) {
+                    if (w.targetNodeId != n.id) continue;
+                    for (const QString& wk : w.firewall.whitelistFields.split(QRegularExpression("[,，\\s]+"), Qt::SkipEmptyParts)) {
+                        QString k = wk.trimmed();
+                        if (k.startsWith("vars.")) k = k.mid(5);
+                        else if (k.startsWith("nodes.")) k = k.mid(6);
+                        allowedKeys.insert(k);
+                    }
+                }
+                auto mit = reVarRef.globalMatch(n.userPromptTemplate);
+                while (mit.hasNext()) {
+                    const QString refKey = mit.next().captured(1);
+                    if (!allowedKeys.contains(refKey)) {
+                        addIssue("error", "firewall", n.id, "",
+                                 QString("零历史节点越权引用黑板变量：%1").arg(n.label),
+                                 QString("节点提示词引用了未在入边白名单放行的 vars/nodes.%1，运行时将被零历史防火墙裁剪为空。").arg(refKey),
+                                 "删除该引用，或在入边防火墙 whitelistFields 显式放行。", 14);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (n.type == NodeType::Tool && (n.toolMode == "mcp_tool" || n.toolMode == "library_tool")) {
+            const QString tpl = n.toolArgsTemplate.trimmed();
+            if (!tpl.isEmpty()) {
+                QJsonParseError pe{};
+                const QJsonDocument d = QJsonDocument::fromJson(tpl.toUtf8(), &pe);
+                if (pe.error != QJsonParseError::NoError || !d.isObject()) {
+                    addIssue("error", "contract", n.id, "",
+                             QString("工具参数模板不是合法 JSON：%1").arg(n.label),
+                             QString("toolArgsTemplate 语法错误：%1").arg(pe.errorString()),
+                             "改为合法 JSON 对象并使用 \"{{int:...}}\" / \"{{json:...}}\" 宏绑定。", 16);
+                }
+            }
+            if (envCtx) {
+                if (n.toolMode == "mcp_tool") {
+                    const QString plgSlug = n.targetToolRef.pluginSlug;
+                    if (!plgSlug.isEmpty() && envCtx->pluginEnabledBySlug.contains(plgSlug) && !envCtx->pluginEnabledBySlug.value(plgSlug)) {
+                        addIssue("error", "contract", n.id, "",
+                                 QString("依赖插件已停用：%1 (%2)").arg(n.label, plgSlug),
+                                 "该工具节点引用的插件当前处于停用状态，运行将会失败。",
+                                 "前往工具库「插件」页一键启用该插件。", 16);
+                    } else if (!n.targetToolRef.toolName.isEmpty()) {
+                        const QString key = QString("%1:%2:%3").arg(n.targetToolRef.pluginSlug, n.targetToolRef.serverKey, n.targetToolRef.toolName);
+                        if (!envCtx->enabledMcpToolKeys.contains(key) && !envCtx->enabledMcpToolKeys.contains(n.targetToolName)) {
+                            addIssue("warn", "contract", n.id, "",
+                                     QString("未同步或缺失 MCP 工具：%1").arg(n.targetToolRef.toolName),
+                                     "当前缓存中未找到该已启用 MCP 工具，请确认所属插件已安装并完成工具同步。",
+                                     "在工具库点击「同步工具」或检查插件安装状态。", 10);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (n.type == NodeType::Condition) {
+            bool hasFalseWire = false;
+            for (const auto& w : graph.wires) {
+                if (w.sourceNodeId == n.id && w.sourcePort == "false") { hasFalseWire = true; break; }
+            }
+            if (!hasFalseWire) {
+                addIssue("warn", "loop", n.id, "",
+                         QString("条件节点未连接 false 异常出口：%1").arg(n.label),
+                         "v2.1 引擎采用 Fail-Closed 策略，条件不满足且未连 false 出口将直接报错终止运行。",
+                         "将 false 出口连向人工介入或返修节点。", 8);
             }
         }
 

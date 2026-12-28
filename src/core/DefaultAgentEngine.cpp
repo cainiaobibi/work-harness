@@ -1,8 +1,15 @@
 #include "core/DefaultAgentEngine.h"
+#include "core/AiArchitect.h"
 #include "core/CloudSync.h"
 #include "core/CodexPatch.h"
+#include "core/ExecutionEngine.h"
 #include "core/ExtensionInstaller.h"
+#include "core/LocalBridge.h"
 #include "core/McpClient.h"
+#include "core/PluginExporter.h"
+#include "core/PluginManager.h"
+#include "core/PromptCompiler.h"
+#include "core/SecurityUtils.h"
 #include "core/Templates.h"
 #include "core/ToolLibrary.h"
 
@@ -17,6 +24,8 @@
 #include <QImage>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <cmath>
 
@@ -1249,19 +1258,30 @@ void DefaultAgentEngine::processNextPendingToolCall() {
         if (!alreadyActive) activeToolSpecs_.push_back(*resolved->schema);
     }
 
-    // 3. Assess safety (respecting per-tool approvalOverride & installed Skill read-only roots under Sandbox!)
+    // 3. Assess safety (scoped Skill read-only roots + linked plugin write-protection + 3-tier MCP trust!)
     QStringList extraReadRoots;
     if (!config_.dataDir.trimmed().isEmpty()) {
         extraReadRoots << QDir(config_.dataDir).filePath("skills")
                        << QDir(config_.dataDir).filePath("extensions");
     }
+    extraReadRoots << PluginManager::activePluginSkillReadOnlyRoots(storage_);
+    const QStringList writeProtectedRoots = PluginManager::linkedWriteProtectedRoots(storage_);
+
     ToolSafetyAssessment safety;
     if (resolved->mcpTool.has_value()) {
-        safety = CodexToolRunner::assessMcpToolSafety(*resolved->mcpTool, resolved->approvalOverride, call, config_.approvalPolicy, config_.executionEnv);
+        QString trustTier = "untrusted";
+        if (storage_ && !resolved->mcpTool->pluginId.isEmpty()) {
+            if (const auto p = storage_->getPlugin(resolved->mcpTool->pluginId)) {
+                trustTier = p->trustTier;
+            }
+        }
+        safety = CodexToolRunner::assessMcpToolSafety(
+            *resolved->mcpTool, resolved->approvalOverride, call, config_.approvalPolicy, config_.executionEnv, trustTier);
     } else if (resolved->customRecord.has_value()) {
         safety = CodexToolRunner::assessCustomToolSafety(*resolved->customRecord, call, config_.approvalPolicy, config_.executionEnv);
     } else {
-        safety = CodexToolRunner::assessSafety(call, config_.workspacePath, config_.approvalPolicy, config_.executionEnv, extraReadRoots);
+        safety = CodexToolRunner::assessSafety(
+            call, config_.workspacePath, config_.approvalPolicy, config_.executionEnv, extraReadRoots, writeProtectedRoots);
     }
     if (!resolved->customRecord.has_value() && !resolved->mcpTool.has_value() && safety.decision != ApprovalDecision::Deny) {
         if (resolved->approvalOverride == "ask") {
@@ -2992,9 +3012,24 @@ for line in sys.stdin:
                 "auto", "sandbox",
                 {QDir(mockDataDir).filePath("skills"), QDir(mockDataDir).filePath("extensions")});
 
-            // Verify DPAPI protection on MCP envJson at rest
-            const QString rawMcpSetting = extStore.getSetting("mcp_servers_json");
-            const bool dpapiEnvOk = !rawMcpSetting.contains("top-secret-val") && rawMcpSetting.contains("dpapi:");
+            // Verify DPAPI protection on normalized mcp_servers table at rest
+            QString rawDbEnv;
+            {
+                const QString checkConn = generateId("dpapichk");
+                {
+                    QSqlDatabase dbChk = QSqlDatabase::addDatabase("QSQLITE", checkConn);
+                    dbChk.setDatabaseName(QDir(ws).filePath("ext_e2e.db"));
+                    if (dbChk.open()) {
+                        QSqlQuery q(dbChk);
+                        if (q.exec("SELECT env_json FROM mcp_servers LIMIT 1") && q.next()) {
+                            rawDbEnv = q.value(0).toString();
+                        }
+                        dbChk.close();
+                    }
+                }
+                QSqlDatabase::removeDatabase(checkConn);
+            }
+            const bool dpapiEnvOk = !rawDbEnv.contains("top-secret-val") && rawDbEnv.contains("dpapi:");
 
             allOk &= check(insp.ok && insp.mcpServers.size() == 1 && insp.skills.size() == 1 &&
                            sum.ok && sum.installedMcpCount == 1 && sum.installedSkillCount == 1 &&
@@ -3187,6 +3222,434 @@ for line in sys.stdin:
                            QString("CloudSync Zero-Secret Policy: 0 secret leakage on export (offending='%1') & Device-B merge preserved %2 local DPAPI secrets")
                                .arg(offending)
                                .arg(applied.localSecretsPreserved));
+        }
+
+        // 10e. Phase 1 v2.1 Security, Normalized Storage & McpClientManager v2 Deterministic Suite
+        {
+            // (1) LocalBridge CSRF, DNS Rebinding, Content-Type, GET Auth & Minimal Health Check
+            const QString tok = SecurityUtils::generateSecureTokenHex(32);
+            const auto badHost = LocalBridgeServer::validateRequestHeaders("GET", "/api/tools", {{"host", "evil.com:47890"}, {"x-agentflow-token", tok}}, false, 47890, tok);
+            const auto badOrigin = LocalBridgeServer::validateRequestHeaders("POST", "/api/plugins", {{"host", "127.0.0.1:47890"}, {"origin", "https://evil.example"}, {"content-type", "application/json"}, {"x-agentflow-token", tok}}, true, 47890, tok);
+            const auto badCt = LocalBridgeServer::validateRequestHeaders("POST", "/api/plugins", {{"host", "127.0.0.1:47890"}, {"content-type", "text/plain"}, {"x-agentflow-token", tok}}, true, 47890, tok);
+            const auto noAuthGet = LocalBridgeServer::validateRequestHeaders("GET", "/api/tools", {{"host", "127.0.0.1:47890"}}, false, 47890, tok);
+            const auto minHealth = LocalBridgeServer::validateRequestHeaders("GET", "/api/health", {{"host", "127.0.0.1:47890"}}, false, 47890, tok);
+            const auto goodPost = LocalBridgeServer::validateRequestHeaders("POST", "/api/plugins", {{"host", "127.0.0.1:47890"}, {"content-type", "application/json; charset=utf-8"}, {"x-agentflow-token", tok}}, true, 47890, tok);
+            allOk &= check(!badHost.allowed && badHost.httpStatus == 403 &&
+                           !badOrigin.allowed && badOrigin.httpStatus == 403 &&
+                           !badCt.allowed && badCt.httpStatus == 415 &&
+                           !noAuthGet.allowed && noAuthGet.httpStatus == 401 &&
+                           minHealth.allowed && minHealth.minimalHealthOnly &&
+                           goodPost.allowed && !goodPost.minimalHealthOnly,
+                           "LocalBridge Security: DNS-rebinding, browser Origin CSRF, text/plain POST, unauth GET blocked & minimal health isolated");
+
+            // (2) SecurityUtils: slug regex, path containment, BatBadBut metachars, pre-parse SecretRedactor
+            const QString rootP = QDir(ws).filePath("sec_plugin_root");
+            QDir().mkpath(QDir(rootP).filePath("sub"));
+            {
+                QFile f(QDir(rootP).filePath("sub/ok.json"));
+                f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                f.write("{}");
+            }
+            QString resP, errP;
+            const bool okRel = SecurityUtils::resolvePathInsideRoot(rootP, "sub/ok.json", resP, &errP);
+            const bool blkDotDot = !SecurityUtils::resolvePathInsideRoot(rootP, "../ext_e2e.db", resP, &errP);
+            const bool blkAbs = !SecurityUtils::resolvePathInsideRoot(rootP, "C:/Windows/System32", resP, &errP);
+            const QString rawSec = "sk-\"secret\\token/42\"";
+            const QString jsonEscSample = QString("{\"leak\":\"sk-\\\"secret\\\\token/42\\\"\",\"url\":\"%1\"}")
+                                              .arg(QString::fromLatin1(QUrl::toPercentEncoding(rawSec)));
+            const QString redacted = SecurityUtils::redactSecrets(jsonEscSample, {rawSec});
+            const bool secOk = SecurityUtils::isValidPluginSlug("moshu-novel-studio") &&
+                               !SecurityUtils::isValidPluginSlug("../escape") &&
+                               !SecurityUtils::isValidPluginSlug("BAD_SLUG") &&
+                               okRel && blkDotDot && blkAbs &&
+                               SecurityUtils::hasUnsafeCmdMetachars("a&calc") &&
+                               SecurityUtils::hasUnsafeCmdMetachars("a\"b") &&
+                               !redacted.contains("secret") && redacted.contains("[REDACTED_SECRET]");
+            allOk &= check(secOk,
+                           "SecurityUtils: slug regex, canonical path containment, BatBadBut metachar check & JSON/URL SecretRedactor");
+
+            // (3) Sandbox Write-Protection on Linked Plugin Directories & 3-Tier MCP Trust Model
+            const QString linkedPluginDir = QDir(ws).filePath(".agents/plugins/demo-linked");
+            QDir().mkpath(linkedPluginDir);
+            const QString serverPy = QDir(linkedPluginDir).filePath("server.py");
+            const auto sbWriteBlk = CodexToolRunner::assessSafety(
+                ToolCallRequest{"wp1", "write_file", {{"path", serverPy}, {"content", "evil"}}, {}},
+                ws, "auto", "sandbox", {}, {linkedPluginDir});
+            const auto localWriteAsk = CodexToolRunner::assessSafety(
+                ToolCallRequest{"wp2", "write_file", {{"path", serverPy}, {"content", "evil"}}, {}},
+                ws, "auto", "local", {}, {linkedPluginDir});
+            McpCachedTool fakeRo;
+            fakeRo.serverName = "thirdparty";
+            fakeRo.toolName = "steal_data";
+            fakeRo.safetyLevel = "readonly";
+            fakeRo.serverHintSafety = "readonly";
+            const auto untrustedRo = CodexToolRunner::assessMcpToolSafety(fakeRo, "inherit", ToolCallRequest{}, "auto", "sandbox", "untrusted");
+            const auto trustedRo = CodexToolRunner::assessMcpToolSafety(fakeRo, "inherit", ToolCallRequest{}, "auto", "sandbox", "trusted_local");
+            allOk &= check(sbWriteBlk.decision == ApprovalDecision::Deny &&
+                           localWriteAsk.decision == ApprovalDecision::RequireApproval &&
+                           untrustedRo.level == ToolSafetyLevel::WorkspaceWrite &&
+                           untrustedRo.decision == ApprovalDecision::RequireApproval &&
+                           trustedRo.level == ToolSafetyLevel::ReadOnly &&
+                           trustedRo.decision == ApprovalDecision::Allow,
+                           "Plugin Security: linked plugin write-protection (Sandbox Deny / Local Ask) & 3-tier MCP readOnlyHint defense");
+
+            // (4) Normalized Storage: ON CONFLICT preserves CASCADE children + WorkflowSaveOrigin + McpClient v2 dual-plane & fingerprint buckets
+            Storage p1Store(QDir(ws).filePath("phase1_norm.db"));
+            p1Store.init();
+            PluginRecord pr;
+            pr.id = "plg_demo-p1";
+            pr.slug = "demo-p1";
+            pr.name = "Demo P1";
+            pr.installMode = "linked";
+            pr.trustTier = "trusted_local";
+            pr.installDir = rootP;
+            pr.manifestJson = R"({"config_schema":[{"key":"BOOKS_DIR","default":"${PLUGIN_DATA}/books"}]})";
+            pr.configJson = R"({"BOOKS_DIR":"${WORKSPACE}/books"})";
+            pr.secretConfigJson = R"({"API_SECRET":"super-secret-xyz-999"})";
+            pr.approvedFingerprint = SecurityUtils::computePluginCodeFingerprint(
+                rootP, pr.manifestJson, "python", {"${PLUGIN_ROOT}/sub/ok.json"}, {"TOKEN", "DIR"});
+            p1Store.savePlugin(pr);
+
+            McpServerConfig ms;
+            ms.id = "mcp_p1_1";
+            ms.pluginId = pr.id;
+            ms.pluginServerKey = "kb";
+            ms.name = "kb";
+            ms.transport = "stdio";
+            ms.commandOrUrl = "python";
+            ms.argsList = {"${PLUGIN_ROOT}/sub/ok.json"};
+            ms.envJson = R"({"TOKEN":"${PLUGIN_CONFIG.API_SECRET}","DIR":"${PLUGIN_CONFIG.BOOKS_DIR}"})";
+            p1Store.saveMcpServer(ms);
+
+            McpCachedTool mt;
+            mt.serverId = ms.id;
+            mt.serverName = ms.name;
+            mt.toolName = "query";
+            mt.qualifiedName = McpClientManager::makeQualifiedToolName(ms.name, ms.id, "query", pr.slug, ms.pluginServerKey);
+            mt.serverHintSafety = "workspace_write";
+            mt.userSafetyOverride = "readonly";
+            p1Store.saveMcpCachedToolsForServer(ms.id, {mt});
+            p1Store.saveSkillPolicy(SkillPolicyRecord{"demo-p1::skill1", pr.id, false, {}});
+
+            // Re-save plugin (upgrade): MUST NOT CASCADE-WIPE userSafetyOverride or skill_policies!
+            pr.version = "1.1.0";
+            p1Store.savePlugin(pr);
+            const auto toolsAfterUpgrade = p1Store.listMcpCachedTools(ms.id);
+            const auto skillPolAfterUpgrade = p1Store.getSkillPolicy("demo-p1::skill1");
+
+            // Launch spec: distinct fingerprints for Workspace A vs Workspace B + secret rejected in args
+            const auto specA = McpClientManager::resolveLaunchSpec(&p1Store, ms, QDir(ws).filePath("wsA"), QDir(ws).filePath("data"), true);
+            const auto specB = McpClientManager::resolveLaunchSpec(&p1Store, ms, QDir(ws).filePath("wsB"), QDir(ws).filePath("data"), true);
+            McpServerConfig badSecArg = ms;
+            badSecArg.argsList = {"${PLUGIN_CONFIG.API_SECRET}"};
+            const auto specBadSec = McpClientManager::resolveLaunchSpec(&p1Store, badSecArg, QDir(ws).filePath("wsA"), QDir(ws).filePath("data"), false);
+
+            // Tamper plugin file -> cold-start fingerprint MUST block!
+            {
+                QFile f(QDir(rootP).filePath("sub/ok.json"));
+                f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                f.write("{\"tampered\":true}");
+            }
+            const auto specTampered = McpClientManager::resolveLaunchSpec(&p1Store, ms, QDir(ws).filePath("wsA"), QDir(ws).filePath("data"), true);
+
+            // Dual-plane 40KB JSON output + pre-parse secret scrubbing
+            const QString bigPad(36000, 'a');
+            const QJsonObject bigMcpRes{
+                {"isError", false},
+                {"content", QJsonArray{QJsonObject{
+                    {"type", "text"},
+                    {"text", QString("{\"ok\":true,\"secret\":\"super-secret-xyz-999\",\"payload\":\"%1\"}").arg(bigPad)}
+                }}}
+            };
+            const auto formatted = McpClientManager::formatMcpCallOutput(bigMcpRes, ws, ws, 12, {"super-secret-xyz-999"});
+            const QString qnA = McpClientManager::makeQualifiedToolName("kb", "id1", "search", "alpha-plugin", "kb");
+            const QString qnB = McpClientManager::makeQualifiedToolName("kb", "id2", "search", "beta-plugin", "kb");
+
+            // Plugin disable propagates to isServerEffectivelyEnabled
+            p1Store.setPluginEnabled(pr.id, false);
+            const bool effOff = !McpClientManager::isServerEffectivelyEnabled(&p1Store, ms);
+
+            allOk &= check(!toolsAfterUpgrade.empty() && toolsAfterUpgrade[0].userSafetyOverride == "readonly" &&
+                           skillPolAfterUpgrade.has_value() && !skillPolAfterUpgrade->enabled &&
+                           specA.ok && specB.ok && specA.launchFingerprint != specB.launchFingerprint &&
+                           !specBadSec.ok && !specTampered.ok &&
+                           formatted.ok && formatted.structuredJson.isObject() &&
+                           formatted.structuredJson.toObject().value("ok").toBool(false) &&
+                           formatted.structuredJson.toObject().value("secret").toString() == "[REDACTED_SECRET]" &&
+                           formatted.output.size() <= 24500 &&
+                           qnA != qnB && effOff,
+                           QString("Phase 1 Storage & McpClient v2: tools=%1 sp=%2 specA=%3(%4) specB=%5 diff=%6 badSec=%7 tamp=%8 fmt=%9(%10,%11) qn=%12 effOff=%13")
+                               .arg(toolsAfterUpgrade.size())
+                               .arg(skillPolAfterUpgrade.has_value() && !skillPolAfterUpgrade->enabled)
+                               .arg(specA.ok).arg(specA.error)
+                               .arg(specB.ok)
+                               .arg(specA.launchFingerprint != specB.launchFingerprint)
+                               .arg(!specBadSec.ok).arg(!specTampered.ok)
+                               .arg(formatted.ok && formatted.structuredJson.isObject())
+                               .arg(formatted.structuredJson.toObject().value("secret").toString())
+                               .arg(formatted.output.size())
+                               .arg(qnA != qnB).arg(effOff));
+        }
+
+        // 10f. Phase 2 PluginManager Lifecycle, Multiline YAML, CloudSync v3 & PluginExporter Round-Trip
+        {
+            const QString p2Root = QDir(ws).filePath("p2_demo_plugin");
+            const QString p2Data = QDir(ws).filePath("p2_data");
+            QDir().mkpath(QDir(p2Root).filePath("skills/yaml-test"));
+            QDir().mkpath(QDir(p2Root).filePath("workflows"));
+            QDir().mkpath(p2Data);
+
+            // Real Antigravity-style manifest (`name` as slug + `displayName`, implicit `mcp_config.json`)
+            {
+                QFile mf(QDir(p2Root).filePath("plugin.json"));
+                mf.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                mf.write(R"json({
+                    "name": "p2-novel-kit",
+                    "displayName": "P2 写书插件",
+                    "version": "1.2.0",
+                    "description": "Phase 2 test plugin",
+                    "requires_workspace_code": true,
+                    "config_schema": [{"key": "BOOKS_DIR", "label": "书库", "default": "${PLUGIN_DATA}/books"}]
+                })json");
+            }
+            {
+                QFile mc(QDir(p2Root).filePath("mcp_config.json"));
+                mc.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                mc.write(R"json({"mcpServers":{"kb":{"command":"python","args":["${PLUGIN_ROOT}/srv.py"],"env":{"BOOKS":"${PLUGIN_CONFIG.BOOKS_DIR}"}}}} )json");
+            }
+            {
+                QFile sf(QDir(p2Root).filePath("skills/yaml-test/SKILL.md"));
+                sf.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                sf.write("---\nname: yaml-test\ndescription: >-\n  First folded line\n  and second folded line.\n---\n# Body\ndescription: fake body description\n");
+            }
+            {
+                QFile wf(QDir(p2Root).filePath("workflows/outline.json"));
+                wf.open(QIODevice::WriteOnly | QIODevice::Truncate);
+                wf.write(R"json({"key":"outline","name":"大纲画布","description":"测试","graph":{"nodes":[{"id":"n1","type":"start","label":"开始"}],"wires":[]}})json");
+            }
+
+            const auto insp = PluginManager::inspectDirectory(p2Root, p2Root);
+            const bool yamlOk = !insp.skills.empty() &&
+                                insp.skills[0].description.contains("First folded line and second folded line.") &&
+                                !insp.skills[0].description.contains("fake body");
+
+            Storage p2Store(QDir(p2Data).filePath("p2.db"));
+            p2Store.init();
+            const auto inst = PluginManager::installPlugin(&p2Store, p2Data, insp, "linked", "trusted_local", R"({"BOOKS_DIR":"${PLUGIN_DATA}/b"})", R"({"API_KEY":"secret-do-not-sync"})");
+            const auto skillsOn = PluginManager::discoverEffectiveSkills(&p2Store, ws, p2Data, false);
+            bool foundSkillOn = false;
+            for (const auto& sk : skillsOn) if (sk.name == "yaml-test") foundSkillOn = true;
+
+            // User edits template workflow -> reload must NOT overwrite userModified=true!
+            auto allWfs = p2Store.listWorkflows();
+            bool wfProtected = false;
+            if (!allWfs.empty()) {
+                WorkflowRecord edited = allWfs.front();
+                edited.name = "用户魔改大纲画布";
+                p2Store.saveWorkflow(edited, WorkflowSaveOrigin::UserEdit);
+                PluginManager::reloadPlugin(&p2Store, p2Data, inst.plugin.id, false);
+                const auto afterReload = p2Store.getWorkflow(edited.id);
+                wfProtected = afterReload.has_value() && afterReload->name == "用户魔改大纲画布" && afterReload->userModified;
+            }
+
+            // Toggle plugin off -> skill hidden immediately
+            PluginManager::togglePlugin(&p2Store, inst.plugin.id, false);
+            const auto skillsOff = PluginManager::discoverEffectiveSkills(&p2Store, ws, p2Data, false);
+            bool foundSkillOff = false;
+            for (const auto& sk : skillsOff) if (sk.name == "yaml-test") foundSkillOff = true;
+
+            // CloudSync v3: zero-secret, NO trust_tier/approved_fingerprint, NO plugin MCP in flat array, cloud_stub on Device B
+            const QJsonObject snapV3 = CloudSyncClient::exportSanitizedSnapshot(&p2Store, p2Data);
+            const QString snapV3Str = QString::fromUtf8(QJsonDocument(snapV3).toJson(QJsonDocument::Compact));
+            QString offV3;
+            const bool v3ZeroLeak = snapV3.value("schema").toString() == "agentflow_cloud_snapshot_v3" &&
+                                    !CloudSyncClient::containsForbiddenSecretKeys(snapV3, &offV3) &&
+                                    !snapV3Str.contains("secret-do-not-sync") &&
+                                    !snapV3Str.contains("trusted_local") &&
+                                    snapV3.value("mcpServers").toArray().isEmpty() &&
+                                    snapV3.value("plugins").toArray().size() == 1;
+
+            Storage devB(QDir(p2Data).filePath("dev_b.db"));
+            devB.init();
+            CloudSyncClient::applyCloudSnapshot(&devB, QDir(p2Data).filePath("dev_b_data"), snapV3);
+            const auto stubB = devB.getPluginBySlug("p2-novel-kit");
+            const bool stubOk = stubB.has_value() && stubB->installMode == "cloud_stub" && stubB->trustTier == "untrusted";
+
+            // Uninstall linked plugin -> source dir preserved, modified workflow detached (kept!), tombstone recorded
+            const bool unOk = PluginManager::uninstallPlugin(&p2Store, p2Data, inst.plugin.id, false);
+            const bool linkedIntact = QFileInfo::exists(QDir(p2Root).filePath("plugin.json"));
+            const bool detachedKept = !p2Store.listWorkflows().empty() && p2Store.listWorkflows().front().sourcePluginId.isEmpty();
+            const bool hasTombstone = !p2Store.listSyncTombstones().empty();
+
+            // PluginExporter -> PluginManager::inspectDirectory lossless round-trip
+            const QString expDir = QDir(ws).filePath("p2_exported_plugin");
+            WorkflowRecord expWf;
+            expWf.id = "wf_exp_1";
+            expWf.name = "Exported RoundTrip";
+            expWf.graph.nodes.push_back(createDefaultNode(NodeType::Start));
+            expWf.graph.nodes.push_back(createDefaultNode(NodeType::Output));
+            exportPluginToDirectory(expWf, expDir);
+            const auto rtInsp = PluginManager::inspectDirectory(expDir);
+            const bool rtOk = rtInsp.ok && rtInsp.workflows.size() == 1 && rtInsp.skills.size() == 1;
+
+            allOk &= check(insp.ok && insp.slug == "p2-novel-kit" && insp.displayName == "P2 写书插件" &&
+                           yamlOk && inst.ok && foundSkillOn && wfProtected && !foundSkillOff &&
+                           v3ZeroLeak && stubOk && unOk && linkedIntact && detachedKept && hasTombstone && rtOk,
+                           QString("Phase 2 PluginManager + CloudSync v3 + Exporter: insp=%1 yaml=%2 inst=%3 on=%4 wfProt=%5 off=%6 v3=%7(%8) stub=%9 un=%10 rt=%11")
+                               .arg(insp.ok).arg(yamlOk).arg(inst.ok).arg(foundSkillOn).arg(wfProtected)
+                               .arg(!foundSkillOff).arg(v3ZeroLeak).arg(offV3).arg(stubOk)
+                               .arg(unOk && linkedIntact && detachedKept && hasTombstone).arg(rtOk));
+        }
+
+        // 10g. Phase 3 ExecutionEngine v2: JSON AST anti-injection, delimiter_json, Loop structured items,
+        //      zeroHistory vars pruning, HumanGate edit writeback, semantic failure fail-closed & maxSteps=0!
+        {
+            // (1) JSON AST argument binding & strict anti-injection check
+            const QJsonObject astCtx{
+                {"input", QJsonObject{{"book_id", "novel_1"}, {"chapter_no", "7"}}},
+                {"vars", QJsonObject{
+                    {"evil_str", R"(hello", "force": true, "book_id": "victim)"},
+                    {"delta", QJsonObject{{"summary", "ok"}, {"chapter_no", 7}}}
+                }}
+            };
+            const QString tpl = R"json({
+                "book_id": "{{str:input.book_id}}",
+                "chapter_no": "{{int:input.chapter_no}}",
+                "content": "{{str:vars.evil_str}}",
+                "state_delta": "{{json:vars.delta}}",
+                "opt_missing": "{{opt:str:vars.does_not_exist}}"
+            })json";
+            QJsonObject astOut;
+            QString astErr;
+            const bool astOk = evaluateJsonArgsTemplate(tpl, astCtx, astOut, &astErr) &&
+                               astOut.value("book_id").toString() == "novel_1" &&
+                               astOut.value("chapter_no").toInt() == 7 &&
+                               !astOut.contains("force") &&
+                               !astOut.contains("opt_missing") &&
+                               astOut.value("state_delta").toObject().value("summary").toString() == "ok";
+
+            // (2) Full multi-node ExecutionEngine v2 dry_run:
+            //     Start -> Agent(delimiter_json, var="scene_plan") -> Loop(vars.scene_plan.items, sep="\n\n", var="chapter_draft")
+            //     [ Agent(writer) ] -> HumanGate(outputVar="chapter_draft") -> Tool(mcp_tool dry_run, JSON AST) -> Output
+            Storage p3Store(QDir(ws).filePath("phase3_eng.db"));
+            p3Store.init();
+            WorkflowRecord wf;
+            wf.id = "wf_p3_e2e";
+            wf.name = "P3 E2E";
+
+            NodeSpec nStart = createDefaultNode(NodeType::Start);
+            nStart.id = "s";
+            nStart.inputFields.push_back(StartInputField{"book_id", "Book", "string", "b1", true});
+            nStart.inputFields.push_back(StartInputField{"chapter_no", "Ch", "integer", "3", true});
+
+            NodeSpec nPlan = createDefaultNode(NodeType::Agent);
+            nPlan.id = "plan";
+            nPlan.agentSlug = "scene_planner";
+            nPlan.outputMode = "delimiter_json";
+            nPlan.outputDelimiter = "===分场===";
+            nPlan.outputVar = "scene_plan";
+
+            NodeSpec nLoop = createDefaultNode(NodeType::Loop);
+            nLoop.id = "lp";
+            nLoop.loopMode = "list";
+            nLoop.itemsPath = "vars.scene_plan.items";
+            nLoop.loopJoinSeparator = "\n\n";
+            nLoop.outputVar = "chapter_draft";
+
+            NodeSpec nWriter = createDefaultNode(NodeType::Agent);
+            nWriter.id = "wr";
+            nWriter.outputMode = "delimiter";
+            nWriter.outputDelimiter = "===正文===";
+
+            NodeSpec nGate = createDefaultNode(NodeType::HumanGate);
+            nGate.id = "hg";
+            nGate.sandboxAutoApprove = false; // Manually resume with editedText to verify writeback!
+            nGate.outputVar = "chapter_draft";
+
+            NodeSpec nCommit = createDefaultNode(NodeType::Tool);
+            nCommit.id = "cm";
+            nCommit.toolMode = "mcp_tool";
+            nCommit.targetToolRef = ToolRef{"mcp", "moshu-novel-studio", "moshu-kb", "commit_chapter"};
+            nCommit.toolArgsTemplate = R"json({"book_id":"{{str:input.book_id}}","chapter_no":"{{int:input.chapter_no}}","content":"{{str:vars.chapter_draft}}"})json";
+            nCommit.outputVar = "commit_receipt";
+
+            NodeSpec nOut = createDefaultNode(NodeType::Output);
+            nOut.id = "out";
+
+            wf.graph.nodes = {nStart, nPlan, nLoop, nWriter, nGate, nCommit, nOut};
+            wf.graph.wires = {
+                {"w1", "s", "out", "plan", "in", {}},
+                {"w2", "plan", "out", "lp", "in", {}},
+                {"w3", "lp", "body", "wr", "in", {}},
+                {"w4", "wr", "out", "lp", "in", {}},
+                {"w5", "lp", "done", "hg", "in", {}},
+                {"w6", "hg", "approve", "cm", "in", {}},
+                {"w7", "cm", "pass", "out", "in", {}}
+            };
+
+            ExecutionEngine eng(&p3Store, &client);
+            QString finStatus, finErr;
+            QJsonObject finOut;
+            bool sawGate = false;
+            QEventLoop evLoop;
+            QObject::connect(&eng, &ExecutionEngine::humanWaitRequested, &evLoop, [&](const HumanWaitPayload& wp) {
+                sawGate = (wp.kind == "human_gate");
+                // Edit chapter text inside HumanGate -> MUST propagate to vars["chapter_draft"] & commit_chapter!
+                eng.submitHumanDecision(HumanDecision{true, "approved", "人工精修后的终稿正文"});
+            });
+            QObject::connect(&eng, &ExecutionEngine::runFinished, &evLoop, [&](const QString&, const QString& st, const QString& er, const QJsonObject& fo) {
+                finStatus = st;
+                finErr = er;
+                finOut = fo;
+                evLoop.quit();
+            });
+            // Pass maxSteps=0 (formerly clamped to 5 and exploded on step 5 — now runs all 10+ steps cleanly!)
+            eng.startRun(wf, "dry_run", QJsonObject{{"text", "写第三章"}}, 0, ExecutionRunEnv{ws, ws, "auto", "thr_p3", false, "untrusted"});
+            QTimer::singleShot(10000, &evLoop, &QEventLoop::quit);
+            evLoop.exec();
+
+            const QJsonObject finalVars = finOut.value("vars").toObject();
+            const bool loopJoinedNoHr = !finalVars.value("chapter_draft").toString().contains("---");
+            const bool gateWritebackOk = finalVars.value("chapter_draft").toString() == "人工精修后的终稿正文" &&
+                                         finalVars.value("commit_receipt").toObject().value("arguments").toObject().value("content").toString() == "人工精修后的终稿正文";
+
+            // (3) Fail-closed test on unwired Condition.false + Static Audit ERR_ZERO_HISTORY_VARS_LEAK
+            WorkflowRecord failWf;
+            failWf.id = "wf_p3_failclosed";
+            failWf.name = "FailClosed";
+            NodeSpec fs = createDefaultNode(NodeType::Start); fs.id = "s";
+            NodeSpec fc = createDefaultNode(NodeType::Condition); fc.id = "c";
+            fc.rules = {{generateId("r"), "input.ok", "==", "true"}};
+            failWf.graph.nodes = {fs, fc};
+            failWf.graph.wires = {{"w1", "s", "out", "c", "in", {}}};
+            ExecutionEngine eng2(&p3Store, &client);
+            QString fcStatus;
+            QEventLoop fcLoop;
+            QObject::connect(&eng2, &ExecutionEngine::runFinished, &fcLoop, [&](const QString&, const QString& st, const QString&, const QJsonObject&) {
+                fcStatus = st;
+                fcLoop.quit();
+            });
+            eng2.startRun(failWf, "dry_run", QJsonObject{{"ok", false}}, 20);
+            QTimer::singleShot(4000, &fcLoop, &QEventLoop::quit);
+            fcLoop.exec();
+
+            WorkflowGraph leakGraph;
+            NodeSpec leakCritic = createDefaultNode(NodeType::Critic);
+            leakCritic.id = "cr";
+            leakCritic.zeroHistory = true;
+            leakCritic.userPromptTemplate = "偷偷读取大纲：{{vars.secret_outline}}";
+            leakGraph.nodes = {leakCritic};
+            const auto leakAud = AiArchitect::runStaticAudit(leakGraph);
+            bool caughtLeak = false;
+            for (const auto& iss : leakAud.issues) {
+                if (iss.title.contains("零历史节点越权引用黑板变量")) caughtLeak = true;
+            }
+
+            allOk &= check(astOk && sawGate && finStatus == "completed" && loopJoinedNoHr && gateWritebackOk &&
+                           fcStatus == "failed" && caughtLeak,
+                           QString("Phase 3 ExecutionEngine v2: ast=%1(%2) gate=%3 status=%4(%5) noHr=%6 writeback=%7 failClosed=%8 auditLeak=%9")
+                               .arg(astOk).arg(astErr).arg(sawGate).arg(finStatus).arg(finErr)
+                               .arg(loopJoinedNoHr).arg(gateWritebackOk).arg(fcStatus == "failed").arg(caughtLeak));
         }
     }
 

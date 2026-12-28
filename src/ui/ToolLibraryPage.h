@@ -7,6 +7,7 @@
 #include "ui/Theme.h"
 
 #include <QAction>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -18,12 +19,10 @@
 
 namespace af {
 
-// Standalone Global Tool Library Management Page (独立工具库):
-// - Tools are NOT pre-mounted per agent; agents query & activate them on demand via `search_tools`.
-// - Humans manage everything cleanly in one place:
-//   1. Built-in native C++20 tools: Enable/Disable, On-Demand vs Always-On supply mode, per-tool approval override, JSON Schema inspection
-//   2. Custom CLI/PowerShell & HTTP/Webhook tools: Full CRUD, live Test Run, JSON import/export
-//   3. MCP Connectors & Local SKILL.md discovery
+// Standalone Global Tool Library Page (工具库) — Pure 1:1 OpenAI Codex Desktop Style:
+//   - Centered 740px column + centered 28px headline
+//   - Single-row search + scope dropdown + policy dropdown + compact '+' add button
+//   - Hairline-separated categorized sections with STRICT 50%/50% 2-column borderless rows
 class ToolLibraryPage : public QWidget {
     Q_OBJECT
 public:
@@ -41,6 +40,7 @@ public:
 signals:
     void libraryPolicyChanged();
     void globalApprovalPolicyChanged(const QString& policy);
+    void openPluginsPageRequested(const QString& pluginId);
     void backToChatRequested();
 
 protected:
@@ -56,8 +56,8 @@ private:
     void buildMcpView();
     void buildSkillsView();
 
-    QWidget* createStatusBanner();
     QWidget* createToolCard(const ManagedToolItem& item);
+    void addGlobalControlsToRow(QHBoxLayout* row);
 
     void openToolDetailDialog(const ManagedToolItem& item);
     void openCustomToolEditor(const std::optional<CustomToolRecord>& existing);
@@ -68,6 +68,8 @@ private:
     void deleteCustomTool(const CustomToolRecord& rec);
     void showImportExportMenu(QWidget* anchor);
     void showGlobalPolicyMenu(QWidget* anchor);
+    void showScopeMenu(QWidget* anchor);
+    void showAddActionMenu(QWidget* anchor);
 
     Storage* storage_ = nullptr;     // non-owning
     LlmClient* llmClient_ = nullptr; // non-owning
@@ -77,28 +79,23 @@ private:
     ThemePalette theme_ = darkTheme();
 
     LibraryTab activeTab_ = LibraryTab::AllTools;
-    QString activeCategory_ = "all"; // "all" | "workspace" | "system" | "web" | "context" | "custom"
-    int lastGridCols_ = 3;
+    QString activeCategory_ = "all";
+    int lastGridCols_ = 2;
 
     std::vector<ManagedToolItem> allItems_;
 
-    // Sticky Top Bar
-    QWidget* headerBar_ = nullptr;
-    QPushButton* tabAllBtn_ = nullptr;
-    QPushButton* tabCustomBtn_ = nullptr;
-    QPushButton* tabMcpBtn_ = nullptr;
-    QPushButton* tabSkillsBtn_ = nullptr;
-    QLineEdit* searchEd_ = nullptr;
-    QAction* searchIconAct_ = nullptr;
-    QPushButton* ioBtn_ = nullptr;
-    QPushButton* installExtBtn_ = nullptr;
-    QPushButton* createBtn_ = nullptr;
-    QPushButton* backBtn_ = nullptr;
-
-    // Main Scroll Body
     QScrollArea* scrollArea_ = nullptr;
     QWidget* pageHost_ = nullptr;
     QWidget* centerWrap_ = nullptr;
+
+    QLabel* titleLbl_ = nullptr;
+    QLineEdit* searchEd_ = nullptr;
+    QAction* searchIconAct_ = nullptr;
+    QPushButton* scopeDropBtn_ = nullptr;
+    QPushButton* policyBtn_ = nullptr;
+    QPushButton* addBtn_ = nullptr;
+
+    QWidget* bodyHost_ = nullptr;
     QVBoxLayout* contentLay_ = nullptr;
 };
 

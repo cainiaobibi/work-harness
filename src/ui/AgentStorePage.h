@@ -85,6 +85,8 @@ private:
     void removeAcquiredStoreItem(const QString& storeId, const QString& displayName);
 
     void showCreatePersonalMenu(QWidget* anchor);
+    void showScopeMenu(QWidget* anchor);
+    void showFilterMenu(QWidget* anchor);
     void importPersonalJsonAgent();
     WorkflowRecord saveToPersonalLibrary(const WorkflowRecord& tpl, const QString& baseName);
     void deletePersonalAgent(const WorkflowRecord& wf);
@@ -101,9 +103,9 @@ private:
     ThemePalette theme_ = darkTheme();
     QString activeThreadWorkflowId_;
 
-    StoreTab activeTab_ = StoreTab::CommercialStore;
+    StoreTab activeTab_ = StoreTab::PersonalLibrary;
     PersonalFilter personalFilter_ = PersonalFilter::All;
-    int lastGridCols_ = 4;
+    int lastGridCols_ = 2;
 
     // 100% Real Data Collections
     std::vector<MarketplaceExpert> storeCatalog_;     // Official commercial storefront catalog (read-only)
@@ -116,19 +118,19 @@ private:
 
     QHash<QString, QPixmap> assetCache_;
 
-    // Sticky Top Minimalist Header Bar
-    QWidget* headerBar_ = nullptr;
-    QPushButton* tabStoreBtn_ = nullptr;
-    QPushButton* tabPersonalBtn_ = nullptr;
+    // Pure Codex Desktop Centered Masthead (740px)
+    QLabel* titleLbl_ = nullptr;
     QLineEdit* searchEd_ = nullptr;
     QAction* searchIconAct_ = nullptr;
+    QPushButton* scopeDropBtn_ = nullptr;
+    QPushButton* filterDropBtn_ = nullptr;
     QPushButton* createBtn_ = nullptr;
-    QPushButton* backBtn_ = nullptr;
 
-    // Main Scroll Gallery
+    // Main Scroll Gallery (max-width 740px)
     QScrollArea* scrollArea_ = nullptr;
     QWidget* pageHost_ = nullptr;
     QWidget* centerWrap_ = nullptr;
+    QWidget* bodyHost_ = nullptr;
     QVBoxLayout* contentLay_ = nullptr;
 
     // Centered Detail Modal Overlay

@@ -103,6 +103,30 @@ struct ConditionRule {
     static ConditionRule fromJson(const QJsonObject& obj);
 };
 
+// Structured Start input parameter (renders quick input chips in chat composer)
+struct StartInputField {
+    QString name;
+    QString label;
+    QString type = "string"; // "string" | "integer" | "number" | "boolean"
+    QString defaultValue;
+    bool required = false;
+
+    QJsonObject toJson() const;
+    static StartInputField fromJson(const QJsonObject& obj);
+};
+
+// Canonical collision-proof tool reference stored on canvas nodes (replaces fragile mcp__<srv>__<tool> strings)
+struct ToolRef {
+    QString kind;        // "mcp" | "builtin" | "custom"
+    QString pluginSlug;  // plugin slug if owned by a plugin (e.g. "moshu-novel-studio")
+    QString serverKey;   // stable server key within plugin (e.g. "moshu-kb") or standalone server name
+    QString toolName;    // original tool name (e.g. "pack_chapter_context" or "read_file")
+
+    bool isEmpty() const { return toolName.trimmed().isEmpty(); }
+    QJsonObject toJson() const;
+    static ToolRef fromJson(const QJsonObject& obj);
+};
+
 struct WireFirewall {
     QString label;
     QString color = "#64748B";
@@ -128,16 +152,28 @@ struct NodeSpec {
 
     // Start
     QString defaultInput;
+    std::vector<StartInputField> inputFields;
+
+    // Shared named blackboard variable slot (writes result into ctx["vars"][outputVar])
+    QString outputVar;
 
     // Prompt / Agent / Critic / Orchestrator
     QString promptMode = "blocks"; // "blocks" | "raw"
     QString rawPrompt;
     std::vector<ThinkingBlock> blocks;
     bool zeroHistory = false;
-    QString outputMode = "text"; // "text" | "delimiter" | "json"
+    QString outputMode = "text"; // "text" | "delimiter" | "json" | "delimiter_json"
     QString outputDelimiter = "===交付===";
     std::vector<JsonFieldSpec> jsonFields;
     QString userPromptTemplate;
+
+    // Agent / Critic optional autonomous tool calling (ExecutionEngine v2)
+    bool enableTools = false;
+    QString toolScopeMode = "none"; // "none" | "whitelist" | "plugin" | "on_demand_all"
+    QStringList allowedPlugins;
+    std::vector<ToolRef> allowedTools;
+    int maxToolRounds = 8;
+    bool readOnlyToolsOnly = false; // Default true on newly created Critic nodes!
 
     // Model Routing
     QString providerId;
@@ -161,9 +197,10 @@ struct NodeSpec {
     int loopCount = 3;
     QString itemsPath = "prev.json.items";
     int maxIterations = 10;
+    QString loopJoinSeparator = "\n\n"; // Configurable join separator (never forces Markdown '---')
 
     // Tool
-    QString toolMode = "python_check"; // "python_check" | "http_request" | "text_transform"
+    QString toolMode = "python_check"; // "python_check" | "http_request" | "text_transform" | "mcp_tool" | "library_tool"
     int minChars = 0;
     int maxChars = 5000;
     QString forbiddenWords;
@@ -172,10 +209,19 @@ struct NodeSpec {
     QString httpUrl;
     QString httpBody = "{\"text\": \"{{prev.deliverable}}\"}";
     QString transformTemplate = "{{prev.deliverable}}";
+    ToolRef targetToolRef;
+    QString targetToolName; // Optional fallback display / legacy name
+    QString toolArgsTemplate = "{}"; // Valid JSON AST binding template
+    int toolTimeoutMs = 60000;
+    QString onToolError = "route_fail"; // "route_fail" | "abort_run"
+    QString outputBinding = "attach_var_preserve_deliverable"; // "attach_var_preserve_deliverable" | "replace_deliverable"
+    QString resultCheck = "auto_semantic"; // "auto_semantic" | "transport_only" | "custom_path"
+    QString successPath; // Optional JSON path when resultCheck == "custom_path"
 
     // Human Gate
     QString gatePrompt = "请审阅当前阶段产出，决定放行继续还是附意见打回：";
     bool sandboxAutoApprove = false;
+    bool outputExpectJson = false; // When true, validates editedText as JSON and writes QJsonObject into vars[outputVar]
 
     QJsonObject toJson() const;
     static NodeSpec fromJson(const QJsonObject& obj);
@@ -206,11 +252,20 @@ struct WorkflowGraph {
     static WorkflowGraph fromJson(const QJsonObject& obj);
 };
 
+enum class WorkflowSaveOrigin {
+    UserEdit,
+    PluginTemplate,
+    CloudSync
+};
+
 struct WorkflowRecord {
     QString id;
     QString name;
     QString description;
     WorkflowGraph graph;
+    QString sourcePluginId;      // Owning plugin ID if installed from a plugin template
+    QString pluginWorkflowKey;   // Stable key inside plugin manifest (e.g. "skeleton_architect")
+    bool userModified = false;   // True once user edits/patches canvas (protected from template overwrites)
     QString createdAt;
     QString updatedAt;
 };
@@ -368,33 +423,89 @@ struct SkillEntry {
     QString source;      // "已安装" | "工作区" | "插件" | "全局" | "导入"
     QString installDir;  // Root folder under <dataDir>/skills/<slug> if user-installed (enables 1-click uninstall)
     QString sourceUrl;   // Optional GitHub URL or origin recorded in .agentflow_origin.json
+    QString pluginId;    // Owning plugin ID if owned by an installed plugin
+    QString pluginSlug;  // Owning plugin slug
+    QString pluginName;  // Owning plugin display name
+    QString skillKey;    // Stable policy key: "<pluginSlug>::<name>" or "local::<canonicalPath>"
+    bool enabled = true; // Effective enabled state
+};
+
+// First-class Plugin Registry entity (Bundle of MCP servers + Skills + Workflow templates + Config)
+struct PluginRecord {
+    QString id;                      // "plg_<slug>"
+    QString slug;                    // ^[a-z0-9][a-z0-9-]{1,48}$
+    QString name;                    // Display name
+    QString version = "1.0.0";
+    QString description;
+    QString author;
+    QString category = "general";
+    QString installMode = "managed"; // "managed" | "linked" | "cloud_stub"
+    QString trustTier = "untrusted"; // "builtin" | "trusted_local" | "untrusted" (LOCAL ONLY, never synced!)
+    QString approvedFingerprint;     // SHA-256 of manifest + launch spec + code files (LOCAL ONLY!)
+    QString installDir;
+    QString sourceUrl;
+    QString manifestJson = "{}";
+    QString configJson = "{}";       // Non-secret config JSON
+    QString secretConfigJson;        // Decrypted in memory; DPAPI-encrypted at rest in SQLite
+    bool enabled = true;
+    QString installedAt;
+    QString updatedAt;
+};
+
+struct SkillPolicyRecord {
+    QString skillKey;
+    QString pluginId;
+    bool enabled = true;
+    QString updatedAt;
+};
+
+struct LocalRuntimeOverride {
+    QString scopeKey;        // e.g. "mcp:<plugin_slug>:<server_key>" or "mcp:<server_id>"
+    QString commandOverride; // Machine-local executable path (NEVER synced to cloud!)
+    QString cwdOverride;
+    QString updatedAt;
+};
+
+struct SyncTombstone {
+    QString entityKind; // "plugin" | "workflow" | "mcp" | "custom_tool"
+    QString entityKey;
+    int deletedRev = 0; // Server snapshot revision (immune to client clock skew)
+    QString deletedAt;
 };
 
 struct McpServerConfig {
     QString id;
+    QString pluginId;            // Owning plugin ID (empty for standalone MCP server)
+    QString pluginServerKey;     // Stable server key inside plugin (e.g. "moshu-kb")
     QString name;
     QString transport = "stdio"; // "stdio" | "http"
-    QString commandOrUrl;
+    QString commandOrUrl;        // Keeps raw template vars (${PLUGIN_ROOT}/${WORKSPACE}/${PLUGIN_CONFIG.*})
     QString args;                // Human-readable joined args (backward compatible)
     QStringList argsList;        // Exact argv array (preferred when non-empty)
     QString cwd;                 // Optional working directory for stdio server
     QString envJson;             // Optional JSON object {"KEY":"VALUE"} (DPAPI-protected at rest)
     QString headersJson;         // Optional JSON object {"Authorization":"Bearer ..."} for HTTP (DPAPI-protected at rest)
     QString sourceUrl;           // Optional origin (GitHub URL / "json" / "local")
-    QString installDir;          // Optional installed extension directory under <dataDir>/extensions/
+    QString installDir;          // Optional installed extension directory
     QString approvalOverride = "inherit"; // "inherit" | "auto" | "ask" | "deny"
     bool enabled = true;
+    QString updatedAt;
 };
 
 // Cached tool schema discovered from a connected MCP server via tools/list
 struct McpCachedTool {
     QString serverId;
     QString serverName;
+    QString pluginId;
+    QString pluginSlug;
+    QString serverKey;
     QString toolName;            // Original MCP tool name (e.g. "open_binary")
-    QString qualifiedName;       // LLM-safe unique name (e.g. "mcp__rea__open_binary", <=64 chars)
+    QString qualifiedName;       // LLM-safe unique name (collision-proof)
     QString description;
     QJsonObject inputSchema;
-    QString safetyLevel = "workspace_write"; // "readonly" (readOnlyHint) | "workspace_write" | "high_risk" (destructiveHint)
+    QString safetyLevel = "workspace_write";      // Effective safety level ("readonly" | "workspace_write" | "high_risk")
+    QString serverHintSafety = "workspace_write"; // Raw hint reported by MCP annotations
+    QString userSafetyOverride;                   // Optional explicit user/trusted-manifest override
 };
 
 // User-registered Custom Tool persisted in SQLite (CLI/PowerShell or HTTP/Webhook)

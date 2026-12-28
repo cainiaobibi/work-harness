@@ -32,6 +32,7 @@ struct CloudAuthResult {
 };
 
 struct CloudApplySummary {
+    int pluginsMerged = 0;
     int workflowsMerged = 0;
     int blueprintsMerged = 0;
     int customToolsMerged = 0;

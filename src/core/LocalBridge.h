@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonObject>
 #include <QObject>
 #include <QTcpServer>
@@ -9,9 +10,20 @@
 
 namespace af {
 
-// Ultra-lightweight localhost-only (127.0.0.1) async HTTP/JSON bridge server.
-// Exposes the full AgentFlowHarness desktop control plane to external AI assistants
-// (Antigravity / Codex CLI / Claude Code / MCP clients) in real time.
+struct BridgeAuthCheckResult {
+    bool allowed = false;
+    bool minimalHealthOnly = false; // Unauthenticated GET /api/health returns stripped {ok,version}
+    int httpStatus = 403;
+    QString error;
+};
+
+// Hardened localhost-only (127.0.0.1) async HTTP/JSON bridge server.
+// Security invariants (v2.1):
+//   - Strict Host header allowlist (127.0.0.1:<port> / localhost:<port>) -> blocks DNS rebinding
+//   - Rejects browser Origin / cross-site Sec-Fetch-Site headers -> blocks browser CSRF
+//   - Enforces Content-Type: application/json on mutating requests -> blocks text/plain simple-POST
+//   - Per-instance 256-bit local bearer token stored with owner-only Win32 Protected DACL / POSIX 0600
+//     at %LOCALAPPDATA%/AgentFlowHarness/bridge_token_<port>
 class LocalBridgeServer : public QObject {
     Q_OBJECT
 public:
@@ -31,7 +43,17 @@ public:
 
     bool isListening() const { return server_ && server_->isListening(); }
     quint16 port() const { return server_ ? server_->serverPort() : 0; }
+    QString authToken() const { return authToken_; }
+    QString tokenFilePath() const { return tokenFilePath_; }
     QString lastError() const { return lastError_; }
+
+    // Pure deterministic request-header validator (unit-tested in --self-test-tools)
+    static BridgeAuthCheckResult validateRequestHeaders(const QString& method,
+                                                        const QString& path,
+                                                        const QHash<QString, QString>& lowerHeaders,
+                                                        bool hasBody,
+                                                        quint16 listeningPort,
+                                                        const QString& expectedToken);
 
 private:
     void onNewConnection();
@@ -41,6 +63,8 @@ private:
 
     QTcpServer* server_ = nullptr; // owned by this
     RouteHandler routeHandler_;
+    QString authToken_;
+    QString tokenFilePath_;
     QString lastError_;
 };
 

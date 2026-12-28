@@ -1,14 +1,22 @@
 #include "ui/ToolLibraryPage.h"
 #include "core/ExtensionInstaller.h"
 #include "core/McpClient.h"
+#include "core/PluginManager.h"
 #include "ui/CleanMenu.h"
 #include "ui/Dialogs.h"
 #include "ui/VectorIcons.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
 #include <QDialog>
 #include <QDir>
+#include <QLinearGradient>
+#include <QRadialGradient>
+#include <QPainterPath>
+#include <QEnterEvent>
+#include <QMouseEvent>
+#include <functional>
 #include <QFile>
 #include <QFileDialog>
 #include <QFontMetrics>
@@ -163,7 +171,7 @@ public:
         root->setContentsMargins(20, 18, 20, 16);
         root->setSpacing(12);
 
-        auto* title = new QLabel(editing ? "编辑工具库自定义工具" : "注册新的自定义工具（无需装载，智能体可自动查询调用）", this);
+        auto* title = new QLabel(editing ? "编辑自定义工具" : "新建自定义工具", this);
         title->setStyleSheet(QString("font-size:15.5px; font-weight:700; color:%1;").arg(th.inkPrimary.name()));
         root->addWidget(title);
 
@@ -196,17 +204,17 @@ public:
         nameEd_->setPlaceholderText("例如 git_changelog（小写字母+下划线）");
         titleEd_ = new QLineEdit(formHost);
         titleEd_->setPlaceholderText("例如 Git 变更日志");
-        addField(r1, "工具标识（供模型调用）*", nameEd_, 1);
-        addField(r1, "中文展示名称*", titleEd_, 1);
+        addField(r1, "工具标识 *", nameEd_, 1);
+        addField(r1, "展示名称 *", titleEd_, 1);
         fl->addLayout(r1);
 
         // Row 2: description
-        auto* descLbl = new QLabel("能力描述（智能体调用 search_tools 时据此判断是否命中）*", formHost);
+        auto* descLbl = new QLabel("功能描述 *", formHost);
         descLbl->setStyleSheet(QString("font-size:11.5px; font-weight:600; color:%1;").arg(th.inkSecondary.name()));
         fl->addWidget(descLbl);
         descEd_ = new QPlainTextEdit(formHost);
         descEd_->setFixedHeight(58);
-        descEd_->setPlaceholderText("清晰描述工具能做什么、何时使用、返回什么结果…");
+        descEd_->setPlaceholderText("简述工具用途与返回结果…");
         fl->addWidget(descEd_);
 
         // Row 3: category + tags + kind
@@ -239,7 +247,7 @@ public:
         auto* spl = new QVBoxLayout(shellPage);
         spl->setContentsMargins(0, 0, 0, 0);
         spl->setSpacing(4);
-        auto* cmdLbl = new QLabel("PowerShell 命令模板（支持 {{参数名}} 占位符，同时注入 $env:AF_TOOL_ARGS_JSON 与 $env:AF_ARG_<名>）*", shellPage);
+        auto* cmdLbl = new QLabel("命令模板（支持 {{参数名}}）*", shellPage);
         cmdLbl->setWordWrap(true);
         cmdLbl->setStyleSheet(QString("font-size:11.5px; font-weight:600; color:%1;").arg(th.inkSecondary.name()));
         cmdEd_ = new QPlainTextEdit(shellPage);
@@ -289,7 +297,7 @@ public:
 
         // Params JSON Schema + quick preset buttons
         auto* scHdr = new QHBoxLayout();
-        auto* scLbl = new QLabel("输入参数 JSON Schema（标准 OpenAI Function Calling 格式）", formHost);
+        auto* scLbl = new QLabel("参数 Schema (JSON)", formHost);
         scLbl->setStyleSheet(QString("font-size:11.5px; font-weight:600; color:%1;").arg(th.inkSecondary.name()));
         scHdr->addWidget(scLbl);
         scHdr->addStretch(1);
@@ -324,13 +332,13 @@ public:
         auto* r4 = new QHBoxLayout();
         r4->setSpacing(10);
         safetyCombo_ = new QComboBox(formHost);
-        safetyCombo_->addItem("只读安全 (readonly)", "readonly");
-        safetyCombo_->addItem("工作区写入 (workspace_write)", "workspace_write");
-        safetyCombo_->addItem("高危需审批 (high_risk)", "high_risk");
+        safetyCombo_->addItem("只读", "readonly");
+        safetyCombo_->addItem("写入", "workspace_write");
+        safetyCombo_->addItem("需审批", "high_risk");
 
         supplyCombo_ = new QComboBox(formHost);
-        supplyCombo_->addItem("按需自查（推荐 · 零预装载）", false);
-        supplyCombo_->addItem("常驻直连（每轮直供）", true);
+        supplyCombo_->addItem("按需加载", false);
+        supplyCombo_->addItem("常驻启用", true);
 
         timeoutSpin_ = new QSpinBox(formHost);
         timeoutSpin_->setRange(1000, 120000);
@@ -339,7 +347,7 @@ public:
         timeoutSpin_->setValue(30000);
 
         addField(r4, "安全等级", safetyCombo_, 1);
-        addField(r4, "供给模式", supplyCombo_, 1);
+        addField(r4, "加载方式", supplyCombo_, 1);
         addField(r4, "超时时间", timeoutSpin_, 1);
         fl->addLayout(r4);
 
@@ -353,7 +361,7 @@ public:
         tcl->setSpacing(6);
 
         auto* thRow = new QHBoxLayout();
-        auto* tl = new QLabel("一键试跑测试（保存前验证实际输出）", testCard);
+        auto* tl = new QLabel("试跑测试", testCard);
         tl->setStyleSheet(QString("font-size:12px; font-weight:700; color:%1;").arg(th.inkPrimary.name()));
         testRunBtn_ = new QPushButton("试跑测试", testCard);
         testRunBtn_->setFixedHeight(26);
@@ -590,6 +598,112 @@ private:
 
 } // namespace
 
+// ==================== Pure 1:1 Codex Desktop 2-Column Helpers ====================
+namespace {
+
+class CodexToolRow : public QFrame {
+public:
+    CodexToolRow(const ThemePalette& theme, std::function<void()> onClick, QWidget* parent = nullptr)
+        : QFrame(parent), theme_(theme), onClick_(std::move(onClick)) {
+        if (onClick_) setCursor(Qt::PointingHandCursor);
+        setAttribute(Qt::WA_Hover, true);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        setFixedHeight(60);
+    }
+
+protected:
+    void enterEvent(QEnterEvent* e) override { hovered_ = true; update(); QFrame::enterEvent(e); }
+    void leaveEvent(QEvent* e) override { hovered_ = false; update(); QFrame::leaveEvent(e); }
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton && rect().contains(e->pos()) && onClick_) {
+            QWidget* child = childAt(e->pos());
+            bool hitCtrl = false;
+            for (QWidget* w = child; w && w != this; w = w->parentWidget()) {
+                if (qobject_cast<QAbstractButton*>(w)) { hitCtrl = true; break; }
+            }
+            if (!hitCtrl) onClick_();
+        }
+        QFrame::mouseReleaseEvent(e);
+    }
+    void paintEvent(QPaintEvent*) override {
+        if (!hovered_) return;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        p.setBrush(theme_.dark ? QColor(255, 255, 255, 11) : QColor(15, 23, 42, 9));
+        p.drawRoundedRect(QRectF(rect()), 11.0, 11.0);
+    }
+
+private:
+    ThemePalette theme_;
+    bool hovered_ = false;
+    std::function<void()> onClick_;
+};
+
+class CodexToolGlossyIcon : public QWidget {
+public:
+    CodexToolGlossyIcon(const QString& cat, const QString& sourceKind, bool enabled, QWidget* parent = nullptr)
+        : QWidget(parent), cat_(cat), sourceKind_(sourceKind), enabled_(enabled) {
+        setFixedSize(38, 38);
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF r(0.5, 0.5, width() - 1.0, height() - 1.0);
+        QPainterPath clip;
+        clip.addRoundedRect(r, 10.0, 10.0);
+        p.save();
+        p.setClipPath(clip);
+        if (!enabled_) p.setOpacity(0.45);
+
+        QColor c0("#52525B"), c1("#27272A"), glow("#A1A1AA");
+        if (sourceKind_ == "mcp") { c0 = QColor("#6366F1"); c1 = QColor("#4338CA"); glow = QColor("#C4B5FD"); }
+        else if (sourceKind_ == "skill") { c0 = QColor("#F59E0B"); c1 = QColor("#D97706"); glow = QColor("#FDE68A"); }
+        else if (cat_ == "workspace") { c0 = QColor("#3B82F6"); c1 = QColor("#1D4ED8"); glow = QColor("#93C5FD"); }
+        else if (cat_ == "system") { c0 = QColor("#475569"); c1 = QColor("#1E293B"); glow = QColor("#94A3B8"); }
+        else if (cat_ == "web") { c0 = QColor("#06B6D4"); c1 = QColor("#0369A1"); glow = QColor("#A5F3FC"); }
+        else if (cat_ == "context") { c0 = QColor("#22C55E"); c1 = QColor("#15803D"); glow = QColor("#86EFAC"); }
+        else if (sourceKind_.startsWith("custom")) { c0 = QColor("#8B5CF6"); c1 = QColor("#6D28D9"); glow = QColor("#DDD6FE"); }
+
+        QLinearGradient bg(r.topLeft(), r.bottomRight());
+        bg.setColorAt(0.0, c0);
+        bg.setColorAt(1.0, c1);
+        p.fillRect(r, bg);
+
+        QRadialGradient bloom(r.left() + r.width() * 0.25, r.top() + r.height() * 0.18, r.width() * 0.78);
+        glow.setAlpha(110);
+        bloom.setColorAt(0.0, glow);
+        glow.setAlpha(0);
+        bloom.setColorAt(1.0, glow);
+        p.fillRect(r, bloom);
+
+        paintVectorIcon(&p, categoryIconId(cat_, sourceKind_), QRectF(9.5, 9.5, 19.0, 19.0), QColor("#FFFFFF"), 1.75);
+        p.restore();
+
+        p.setPen(QPen(QColor(255, 255, 255, enabled_ ? 38 : 16), 1.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(clip);
+    }
+
+private:
+    QString cat_;
+    QString sourceKind_;
+    bool enabled_ = true;
+};
+
+QWidget* makeToolGridSpacer(QWidget* parent) {
+    auto* sp = new QWidget(parent);
+    sp->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    sp->setFixedHeight(60);
+    sp->setStyleSheet("background: transparent;");
+    return sp;
+}
+
+} // namespace
+
 // ==================== ToolLibraryPage ====================
 
 ToolLibraryPage::ToolLibraryPage(Storage* storage, LlmClient* llmClient, const QString& dataDir, QWidget* parent)
@@ -604,80 +718,6 @@ ToolLibraryPage::ToolLibraryPage(Storage* storage, LlmClient* llmClient, const Q
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
 
-    // 1. Sticky Top Bar (58px — exact sibling rhythm to AgentStorePage)
-    headerBar_ = new QWidget(this);
-    headerBar_->setObjectName("toolLibHeaderBar");
-    headerBar_->setFixedHeight(58);
-    auto* hl = new QHBoxLayout(headerBar_);
-    hl->setContentsMargins(24, 0, 24, 0);
-    hl->setSpacing(10);
-
-    auto* tabWrap = new QHBoxLayout();
-    tabWrap->setContentsMargins(0, 0, 0, 0);
-    tabWrap->setSpacing(4);
-
-    auto makeTab = [&](const QString& label, LibraryTab tab) {
-        auto* b = new QPushButton(label, headerBar_);
-        b->setFixedHeight(32);
-        b->setCursor(Qt::PointingHandCursor);
-        connect(b, &QPushButton::clicked, this, [this, tab]() {
-            if (activeTab_ == tab) return;
-            activeTab_ = tab;
-            rebuildTopTabs();
-            rebuildContent();
-        });
-        tabWrap->addWidget(b);
-        return b;
-    };
-
-    tabAllBtn_ = makeTab("全部工具", LibraryTab::AllTools);
-    tabCustomBtn_ = makeTab("自定义工具", LibraryTab::CustomTools);
-    tabMcpBtn_ = makeTab("MCP 连接", LibraryTab::McpServers);
-    tabSkillsBtn_ = makeTab("Skill 技能", LibraryTab::LocalSkills);
-    hl->addLayout(tabWrap);
-
-    hl->addStretch(1);
-
-    searchEd_ = new QLineEdit(headerBar_);
-    searchEd_->setPlaceholderText("搜索工具名称、用途或关键词…");
-    searchEd_->setClearButtonEnabled(true);
-    searchEd_->setFixedHeight(32);
-    searchEd_->setFixedWidth(252);
-    searchIconAct_ = searchEd_->addAction(makeToolSearchIcon(theme_.inkMuted, 13), QLineEdit::LeadingPosition);
-    connect(searchEd_, &QLineEdit::textChanged, this, [this]() { rebuildContent(); });
-    hl->addWidget(searchEd_);
-
-    ioBtn_ = new QPushButton(headerBar_);
-    ioBtn_->setFixedSize(32, 32);
-    ioBtn_->setCursor(Qt::PointingHandCursor);
-    ioBtn_->setToolTip("导入 / 导出自定义工具 JSON");
-    connect(ioBtn_, &QPushButton::clicked, this, [this]() { showImportExportMenu(ioBtn_); });
-    hl->addWidget(ioBtn_);
-
-    installExtBtn_ = new QPushButton(" 安装 MCP/Skill", headerBar_);
-    installExtBtn_->setFixedHeight(32);
-    installExtBtn_->setCursor(Qt::PointingHandCursor);
-    installExtBtn_->setToolTip("从 GitHub 仓库（如 morluto/rea）、标准 mcp.json / server.json 或本地目录安装 MCP 服务器与 Skill");
-    connect(installExtBtn_, &QPushButton::clicked, this, [this]() {
-        openExtensionInstaller(activeTab_ == LibraryTab::LocalSkills ? 0 : 0);
-    });
-    hl->addWidget(installExtBtn_);
-
-    createBtn_ = new QPushButton(" 新建工具", headerBar_);
-    createBtn_->setFixedHeight(32);
-    createBtn_->setCursor(Qt::PointingHandCursor);
-    connect(createBtn_, &QPushButton::clicked, this, [this]() { openCustomToolEditor(std::nullopt); });
-    hl->addWidget(createBtn_);
-
-    backBtn_ = new QPushButton(" 返回对话", headerBar_);
-    backBtn_->setFixedHeight(32);
-    backBtn_->setCursor(Qt::PointingHandCursor);
-    connect(backBtn_, &QPushButton::clicked, this, &ToolLibraryPage::backToChatRequested);
-    hl->addWidget(backBtn_);
-
-    root->addWidget(headerBar_);
-
-    // 2. Main Scroll Body
     scrollArea_ = new QScrollArea(this);
     scrollArea_->setWidgetResizable(true);
     scrollArea_->setFrameShape(QFrame::NoFrame);
@@ -686,17 +726,69 @@ ToolLibraryPage::ToolLibraryPage(Storage* storage, LlmClient* llmClient, const Q
     pageHost_ = new QWidget(scrollArea_);
     pageHost_->setObjectName("toolLibScrollHost");
     auto* outerLay = new QHBoxLayout(pageHost_);
-    outerLay->setContentsMargins(24, 18, 24, 34);
+    outerLay->setContentsMargins(32, 34, 32, 52);
     outerLay->setSpacing(0);
 
+    // Pure Codex Desktop centered 740px editorial column (identical to PluginsPage & AgentStorePage!)
     centerWrap_ = new QWidget(pageHost_);
-    centerWrap_->setMaximumWidth(1220);
+    centerWrap_->setMaximumWidth(740);
     centerWrap_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     centerWrap_->setStyleSheet("background: transparent;");
 
-    contentLay_ = new QVBoxLayout(centerWrap_);
+    auto* colLay = new QVBoxLayout(centerWrap_);
+    colLay->setContentsMargins(0, 0, 0, 0);
+    colLay->setSpacing(0);
+
+    // 1. Centered Codex Editorial Title
+    titleLbl_ = new QLabel("工具库", centerWrap_);
+    titleLbl_->setAlignment(Qt::AlignCenter);
+    colLay->addWidget(titleLbl_);
+    colLay->addSpacing(24);
+
+    // 2. Single-Row Search Bar + Scope Dropdown + Policy Dropdown + Compact '+' Button
+    auto* barRow = new QHBoxLayout();
+    barRow->setContentsMargins(0, 0, 0, 0);
+    barRow->setSpacing(8);
+
+    searchEd_ = new QLineEdit(centerWrap_);
+    searchEd_->setPlaceholderText("搜索工具、MCP 或技能");
+    searchEd_->setClearButtonEnabled(true);
+    searchEd_->setFixedHeight(36);
+    searchIconAct_ = searchEd_->addAction(makeToolSearchIcon(theme_.inkMuted, 13), QLineEdit::LeadingPosition);
+    connect(searchEd_, &QLineEdit::textChanged, this, [this]() { rebuildContent(); });
+    barRow->addWidget(searchEd_, 1);
+
+    scopeDropBtn_ = new QPushButton("全部工具 ⌄", centerWrap_);
+    scopeDropBtn_->setFixedHeight(36);
+    scopeDropBtn_->setCursor(Qt::PointingHandCursor);
+    connect(scopeDropBtn_, &QPushButton::clicked, this, [this]() { showScopeMenu(scopeDropBtn_); });
+    barRow->addWidget(scopeDropBtn_);
+
+    policyBtn_ = new QPushButton("自动放行 ⌄", centerWrap_);
+    policyBtn_->setFixedHeight(36);
+    policyBtn_->setCursor(Qt::PointingHandCursor);
+    policyBtn_->setToolTip("设置全局工具审批策略与联网代理");
+    connect(policyBtn_, &QPushButton::clicked, this, [this]() { showGlobalPolicyMenu(policyBtn_); });
+    barRow->addWidget(policyBtn_);
+
+    addBtn_ = new QPushButton(centerWrap_);
+    addBtn_->setFixedSize(36, 36);
+    addBtn_->setCursor(Qt::PointingHandCursor);
+    addBtn_->setToolTip("新建工具、安装 MCP/Skill 或配置联网");
+    connect(addBtn_, &QPushButton::clicked, this, [this]() { showAddActionMenu(addBtn_); });
+    barRow->addWidget(addBtn_);
+
+    colLay->addLayout(barRow);
+    colLay->addSpacing(26);
+
+    // 3. Strict 50%/50% 2-Column Directory Sections
+    bodyHost_ = new QWidget(centerWrap_);
+    bodyHost_->setStyleSheet("background: transparent;");
+    contentLay_ = new QVBoxLayout(bodyHost_);
     contentLay_->setContentsMargins(0, 0, 0, 0);
-    contentLay_->setSpacing(16);
+    contentLay_->setSpacing(26);
+    colLay->addWidget(bodyHost_);
+    colLay->addStretch(1);
 
     outerLay->addStretch(1);
     outerLay->addWidget(centerWrap_, 100);
@@ -722,6 +814,7 @@ void ToolLibraryPage::setWorkspaceRoot(const QString& workspaceRoot) {
 
 void ToolLibraryPage::setGlobalApprovalPolicy(const QString& policy) {
     globalApprovalPolicy_ = policy;
+    applyThemeStyles();
     if (isVisible()) rebuildContent();
 }
 
@@ -733,10 +826,8 @@ void ToolLibraryPage::refreshLibrary() {
 
 void ToolLibraryPage::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
-    const int avail = qMin(width() - 48, 1220);
-    int cols = 3;
-    if (avail < 680) cols = 1;
-    else if (avail < 980) cols = 2;
+    const int avail = qMin(width() - 64, 740);
+    const int cols = (avail < 540) ? 1 : 2;
     if (cols != lastGridCols_) {
         lastGridCols_ = cols;
         rebuildContent();
@@ -745,56 +836,56 @@ void ToolLibraryPage::resizeEvent(QResizeEvent* event) {
 
 void ToolLibraryPage::applyThemeStyles() {
     const auto& th = theme_;
-    const QString pageBg = th.dark ? "#0F1014" : "#F8F9FB";
-    const QString headerBg = th.dark ? "#13141A" : "#FFFFFF";
-    const QString borderCol = th.dark ? "#222530" : "#EAECEF";
+    const QString bg = th.dark ? "#111113" : "#FFFFFF";
+    const QString ctrlBg = th.dark ? "#1A1A1E" : "#F4F4F6";
+    const QString ctrlBd = th.dark ? "#292930" : "#E4E6EC";
 
-    setStyleSheet(QString("#toolLibraryPage { background:%1; }").arg(pageBg));
-    headerBar_->setStyleSheet(QString("#toolLibHeaderBar { background:%1; border-bottom:1px solid %2; }").arg(headerBg, borderCol));
-    scrollArea_->setStyleSheet(QString("QScrollArea { background:%1; border:none; }").arg(pageBg));
-    scrollArea_->viewport()->setStyleSheet(QString("background:%1;").arg(pageBg));
-    pageHost_->setStyleSheet(QString("#toolLibScrollHost { background:%1; }").arg(pageBg));
+    setStyleSheet(QString("#toolLibraryPage { background:%1; }").arg(bg));
+    scrollArea_->setStyleSheet(QString("QScrollArea { background:%1; border:none; }").arg(bg));
+    scrollArea_->viewport()->setStyleSheet(QString("background:%1;").arg(bg));
+    pageHost_->setStyleSheet(QString("#toolLibScrollHost { background:%1; }").arg(bg));
 
+    if (titleLbl_) titleLbl_->setStyleSheet(QString("font-size:28px; font-weight:600; color:%1; background:transparent;").arg(th.inkPrimary.name()));
     if (searchIconAct_) searchIconAct_->setIcon(makeToolSearchIcon(th.inkMuted, 13));
-    searchEd_->setStyleSheet(QString(
-        "QLineEdit { background:%1; color:%2; border:1px solid %3; border-radius:16px; padding:0 12px 0 6px; font-size:12px; }"
-        "QLineEdit:focus { border-color:%4; }"
-    ).arg(th.dark ? QString("#1B1D26") : QString("#F3F4F6"),
-          th.inkPrimary.name(),
-          th.dark ? QString("#272B38") : QString("#E6E8EE"),
-          th.borderHover.name()));
+    if (searchEd_) {
+        searchEd_->setStyleSheet(QString(
+            "QLineEdit { background:%1; color:%2; border:1px solid %3; border-radius:10px; padding:0 12px 0 6px; font-size:13px; }"
+            "QLineEdit:hover { border-color:%4; }"
+            "QLineEdit:focus { border-color:%5; }"
+        ).arg(ctrlBg, th.inkPrimary.name(), ctrlBd, th.borderHover.name(), th.borderStrong.name()));
+    }
 
-    ioBtn_->setIcon(renderVectorIcon(IconId::Sliders, th.inkSecondary, 14));
-    ioBtn_->setStyleSheet(QString(
-        "QPushButton { background:transparent; border:1px solid %1; border-radius:9px; }"
-        "QPushButton:hover { background:%2; border-color:%3; }"
-    ).arg(borderCol, th.surfaceHover.name(), th.borderHover.name()));
+    const QString dropQss = QString(
+        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:10px; padding:0 13px; font-size:12.5px; font-weight:500; }"
+        "QPushButton:hover { background:%4; border-color:%5; color:%6; }"
+    ).arg(ctrlBg, th.inkPrimary.name(), ctrlBd, th.surfaceHover.name(), th.borderHover.name(), th.inkPrimary.name());
 
-    installExtBtn_->setIcon(renderVectorIcon(IconId::Package, th.inkPrimary, 13));
-    installExtBtn_->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:9px; padding:0 12px; font-size:12px; font-weight:600; }"
-        "QPushButton:hover { background:%4; border-color:%5; }"
-    ).arg(th.dark ? QString("#1B1F2B") : QString("#FFFFFF"),
-          th.inkPrimary.name(),
-          th.borderStrong.name(),
-          th.surfaceHover.name(),
-          th.borderHover.name()));
-
-    createBtn_->setIcon(renderVectorIcon(IconId::Plus, th.primaryBtnFg, 13));
-    createBtn_->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:none; border-radius:9px; padding:0 13px; font-size:12px; font-weight:600; }"
-        "QPushButton:hover { background:%3; }"
-    ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name()));
-
-    backBtn_->setIcon(renderVectorIcon(IconId::ChevronLeft, th.inkSecondary, 13));
-    backBtn_->setStyleSheet(QString(
-        "QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:9px; padding:0 11px; font-size:12px; font-weight:500; }"
-        "QPushButton:hover { background:%3; color:%4; border-color:%5; }"
-    ).arg(th.inkSecondary.name(), borderCol, th.surfaceHover.name(), th.inkPrimary.name(), th.borderHover.name()));
+    if (scopeDropBtn_) scopeDropBtn_->setStyleSheet(dropQss);
+    if (policyBtn_) {
+        policyBtn_->setText(formatApprovalGlobalZh(globalApprovalPolicy_) + " ⌄");
+        policyBtn_->setStyleSheet(dropQss);
+    }
+    if (addBtn_) {
+        addBtn_->setIcon(renderVectorIcon(IconId::Plus, th.inkPrimary, 15));
+        addBtn_->setStyleSheet(QString(
+            "QPushButton { background:%1; border:1px solid %2; border-radius:10px; padding:0; }"
+            "QPushButton:hover { background:%3; border-color:%4; }"
+        ).arg(ctrlBg, ctrlBd, th.surfaceHover.name(), th.borderHover.name()));
+    }
 }
 
 void ToolLibraryPage::rebuildTopTabs() {
-    const auto& th = theme_;
+    if (!scopeDropBtn_) return;
+    QString lbl = "全部工具";
+    if (activeTab_ == LibraryTab::CustomTools) lbl = "自定义工具";
+    else if (activeTab_ == LibraryTab::McpServers) lbl = "MCP 服务";
+    else if (activeTab_ == LibraryTab::LocalSkills) lbl = "Skill 技能";
+    scopeDropBtn_->setText(lbl + " ⌄");
+}
+
+void ToolLibraryPage::addGlobalControlsToRow(QHBoxLayout*) {}
+
+void ToolLibraryPage::showScopeMenu(QWidget* anchor) {
     int execCnt = 0, customCnt = 0, mcpCnt = 0, skillCnt = 0;
     for (const auto& it : allItems_) {
         if (it.sourceKind == "builtin") ++execCnt;
@@ -802,125 +893,60 @@ void ToolLibraryPage::rebuildTopTabs() {
         else if (it.sourceKind == "mcp") ++mcpCnt;
         else if (it.sourceKind == "skill") ++skillCnt;
     }
-
-    tabAllBtn_->setText(QString("全部工具 (%1)").arg(execCnt));
-    tabCustomBtn_->setText(QString("自定义工具 (%1)").arg(customCnt));
-    tabMcpBtn_->setText(QString("MCP 连接 (%1)").arg(mcpCnt));
-    tabSkillsBtn_->setText(QString("Skill 技能 (%1)").arg(skillCnt));
-
-    auto styleTab = [&](QPushButton* b, bool active) {
-        b->setStyleSheet(QString(
-            "QPushButton { background:%1; color:%2; border:none; border-radius:9px; padding:0 13px; font-size:12.5px; font-weight:%3; }"
-            "QPushButton:hover { background:%4; color:%5; }"
-        ).arg(active ? (th.dark ? QString("#222634") : QString("#EFF1F5")) : QString("transparent"),
-              active ? th.inkPrimary.name() : th.inkSecondary.name(),
-              active ? "700" : "500",
-              active ? (th.dark ? QString("#262B3A") : QString("#E8EBF1")) : th.surfaceHover.name(),
-              th.inkPrimary.name()));
+    CleanMenu menu(theme_, this);
+    menu.setMinCardWidth(176);
+    menu.addSectionTitle("工具范围");
+    const std::vector<std::pair<LibraryTab, QString>> opts = {
+        {LibraryTab::AllTools,    QString("全部工具 (%1)").arg(execCnt)},
+        {LibraryTab::CustomTools, QString("自定义工具 (%1)").arg(customCnt)},
+        {LibraryTab::McpServers,  QString("MCP 服务 (%1)").arg(mcpCnt)},
+        {LibraryTab::LocalSkills, QString("Skill 技能 (%1)").arg(skillCnt)}
     };
-    styleTab(tabAllBtn_, activeTab_ == LibraryTab::AllTools);
-    styleTab(tabCustomBtn_, activeTab_ == LibraryTab::CustomTools);
-    styleTab(tabMcpBtn_, activeTab_ == LibraryTab::McpServers);
-    styleTab(tabSkillsBtn_, activeTab_ == LibraryTab::LocalSkills);
+    for (const auto& [tab, lbl] : opts) {
+        QAction* a = menu.addAction(lbl);
+        a->setCheckable(true);
+        a->setChecked(activeTab_ == tab);
+        connect(a, &QAction::triggered, this, [this, tab]() {
+            activeTab_ = tab;
+            rebuildTopTabs();
+            rebuildContent();
+        });
+    }
+    menu.execAlignedBelow(anchor, true, 6);
 }
 
-QWidget* ToolLibraryPage::createStatusBanner() {
-    const auto& th = theme_;
-    const auto sum = ToolLibrary::summarize(storage_, workspaceRoot_, dataDir_);
+void ToolLibraryPage::showAddActionMenu(QWidget* anchor) {
+    CleanMenu menu(theme_, this);
+    menu.setMinCardWidth(216);
+    menu.addSectionTitle("添加与配置");
 
-    auto* bar = new QFrame(centerWrap_);
-    bar->setObjectName("toolLibStatusBar");
-    bar->setStyleSheet(QString(
-        "#toolLibStatusBar { background:%1; border:1px solid %2; border-radius:14px; }"
-    ).arg(th.dark ? QString("#151821") : QString("#FFFFFF"),
-          th.dark ? QString("#232736") : QString("#E8EBF1")));
+    QAction* customAct = menu.addAction(renderVectorIcon(IconId::Plus, theme_.inkPrimary, 14), "新建自定义工具 (CLI / HTTP)");
+    connect(customAct, &QAction::triggered, this, [this]() { openCustomToolEditor(std::nullopt); });
 
-    auto* hl = new QHBoxLayout(bar);
-    hl->setContentsMargins(18, 14, 18, 14);
-    hl->setSpacing(14);
+    QAction* extAct = menu.addAction(renderVectorIcon(IconId::Plug, theme_.inkPrimary, 14), "安装 MCP / Skill 扩展");
+    connect(extAct, &QAction::triggered, this, [this]() { openExtensionInstaller(0); });
 
-    auto* iconBox = new QLabel(bar);
-    iconBox->setFixedSize(36, 36);
-    iconBox->setAlignment(Qt::AlignCenter);
-    iconBox->setPixmap(renderVectorPixmap(IconId::Wrench, 17, th.inkPrimary, 1.7));
-    iconBox->setStyleSheet(QString("background:%1; border-radius:10px;").arg(th.surfaceSubtle.name()));
-    hl->addWidget(iconBox);
+    QAction* mcpManual = menu.addAction(renderVectorIcon(IconId::Sliders, theme_.inkSecondary, 14), "手动配置 MCP 连接…");
+    connect(mcpManual, &QAction::triggered, this, [this]() {
+        McpManagerDialog dlg(theme_, storage_, this);
+        dlg.exec();
+        refreshLibrary();
+        emit libraryPolicyChanged();
+    });
 
-    auto* textCol = new QVBoxLayout();
-    textCol->setSpacing(3);
+    menu.addSeparator();
+    QAction* wsAct = menu.addAction(renderVectorIcon(IconId::Globe, theme_.inkSecondary, 14), "联网搜索与代理设置…");
+    connect(wsAct, &QAction::triggered, this, &ToolLibraryPage::openWebSearchSettingsDialog);
 
-    auto* titleRow = new QHBoxLayout();
-    titleRow->setSpacing(8);
-    auto* tLbl = new QLabel("独立工具库 · 智能体按需自查供给", bar);
-    tLbl->setStyleSheet(QString("font-size:14px; font-weight:700; color:%1; background:transparent;").arg(th.inkPrimary.name()));
-    auto* statPill = new QLabel(
-        QString("已启用 %1 项（含 MCP 工具 %2） ·  按需自查 %3  ·  常驻直连 %4")
-            .arg(sum.enabledExecutable)
-            .arg(sum.totalMcpTools)
-            .arg(sum.onDemandExecutable)
-            .arg(sum.alwaysLoadedExecutable),
-        bar);
-    statPill->setStyleSheet(QString("font-size:11px; font-weight:600; color:%1; background:%2; border-radius:6px; padding:2px 8px;")
-                                .arg(th.inkSecondary.name(), th.surfaceSubtle.name()));
-    titleRow->addWidget(tLbl);
-    titleRow->addWidget(statPill);
-    titleRow->addStretch(1);
+    QAction* ioAct = menu.addAction(renderVectorIcon(IconId::Copy, theme_.inkSecondary, 14), "导入 / 导出自定义工具 JSON…");
+    connect(ioAct, &QAction::triggered, this, [this, anchor]() { showImportExportMenu(anchor); });
 
-    auto* subLbl = new QLabel(
-        "工具无需手动装载到单个智能体。所有已启用工具由智能体在运行时调用 search_tools 自主查询并动态激活，停用即全局拦截。",
-        bar);
-    subLbl->setWordWrap(true);
-    subLbl->setStyleSheet(QString("font-size:12px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
-
-    textCol->addLayout(titleRow);
-    textCol->addWidget(subLbl);
-    hl->addLayout(textCol, 1);
-
-    auto* wsCfgBtn = new QPushButton("联网与代理设置…", bar);
-    wsCfgBtn->setFixedHeight(30);
-    wsCfgBtn->setCursor(Qt::PointingHandCursor);
-    wsCfgBtn->setToolTip("配置 Tavily / Serper / Brave / SearXNG 联网搜索后端及外部网络代理（API Key 使用 Windows DPAPI 加密存储）");
-    wsCfgBtn->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:0 11px; font-size:11.5px; font-weight:500; }"
-        "QPushButton:hover { background:%4; border-color:%5; }"
-    ).arg(th.surfaceSubtle.name(), th.inkPrimary.name(), th.border.name(), th.surfaceHover.name(), th.borderHover.name()));
-    connect(wsCfgBtn, &QPushButton::clicked, this, &ToolLibraryPage::openWebSearchSettingsDialog);
-    hl->addWidget(wsCfgBtn);
-
-    auto* policyBtn = new QPushButton(QString("全局权限：%1 ▾").arg(formatApprovalGlobalZh(globalApprovalPolicy_)), bar);
-    policyBtn->setFixedHeight(30);
-    policyBtn->setCursor(Qt::PointingHandCursor);
-    policyBtn->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:0 11px; font-size:11.5px; font-weight:500; }"
-        "QPushButton:hover { background:%4; border-color:%5; }"
-    ).arg(th.surfaceSubtle.name(), th.inkPrimary.name(), th.border.name(), th.surfaceHover.name(), th.borderHover.name()));
-    connect(policyBtn, &QPushButton::clicked, this, [this, policyBtn]() { showGlobalPolicyMenu(policyBtn); });
-    hl->addWidget(policyBtn);
-
-    if (sum.alwaysLoadedExecutable > 0) {
-        auto* resetBtn = new QPushButton("全部恢复按需自查", bar);
-        resetBtn->setFixedHeight(30);
-        resetBtn->setCursor(Qt::PointingHandCursor);
-        resetBtn->setStyleSheet(QString(
-            "QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:8px; padding:0 11px; font-size:11.5px; }"
-            "QPushButton:hover { background:%3; color:%4; }"
-        ).arg(th.inkSecondary.name(), th.border.name(), th.surfaceHover.name(), th.inkPrimary.name()));
-        connect(resetBtn, &QPushButton::clicked, this, [this]() {
-            ToolLibrary::setAllOnDemand(storage_);
-            refreshLibrary();
-            emit libraryPolicyChanged();
-        });
-        hl->addWidget(resetBtn);
-    }
-
-    return bar;
+    menu.execAlignedBelow(anchor, true, 6);
 }
 
 void ToolLibraryPage::rebuildContent() {
     setUpdatesEnabled(false);
     clearToolLayout(contentLay_);
-
-    contentLay_->addWidget(createStatusBanner());
 
     switch (activeTab_) {
         case LibraryTab::AllTools:
@@ -945,53 +971,11 @@ void ToolLibraryPage::buildToolsGrid(bool customOnly) {
     const auto& th = theme_;
     const QString q = searchEd_ ? searchEd_->text().trimmed().toLower() : QString();
 
-    if (!customOnly) {
-        auto* filterRow = new QHBoxLayout();
-        filterRow->setSpacing(6);
-        const std::vector<std::pair<QString, QString>> cats = {
-            {"all", "全部"},
-            {"workspace", "文件与代码"},
-            {"system", "终端与桌面"},
-            {"web", "联网与浏览"},
-            {"context", "上下文与规划"},
-            {"custom", "自定义工具"}
-        };
-        for (const auto& [key, label] : cats) {
-            const bool active = (activeCategory_ == key);
-            auto* pb = new QPushButton(label, centerWrap_);
-            pb->setFixedHeight(28);
-            pb->setCursor(Qt::PointingHandCursor);
-            pb->setStyleSheet(QString(
-                "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:14px; padding:0 13px; font-size:12px; font-weight:%4; }"
-                "QPushButton:hover { border-color:%5; color:%6; }"
-            ).arg(active ? th.inkPrimary.name() : (th.dark ? QString("#161820") : QString("#FFFFFF")),
-                  active ? (th.dark ? QString("#111318") : QString("#FFFFFF")) : th.inkSecondary.name(),
-                  active ? th.inkPrimary.name() : (th.dark ? QString("#252936") : QString("#E5E7EB")),
-                  active ? "600" : "500",
-                  th.borderHover.name(),
-                  active ? (th.dark ? QString("#111318") : QString("#FFFFFF")) : th.inkPrimary.name()));
-            connect(pb, &QPushButton::clicked, this, [this, key]() {
-                activeCategory_ = key;
-                rebuildContent();
-            });
-            filterRow->addWidget(pb);
-        }
-        filterRow->addStretch(1);
-        contentLay_->addLayout(filterRow);
-    }
-
     std::vector<ManagedToolItem> filtered;
     for (const auto& it : allItems_) {
         if (!it.schema.has_value() || it.sourceKind == "mcp_tool") continue;
         const bool isCustom = (it.sourceKind == "custom_shell" || it.sourceKind == "custom_http");
         if (customOnly && !isCustom) continue;
-        if (!customOnly && activeCategory_ != "all") {
-            if (activeCategory_ == "custom") {
-                if (!isCustom) continue;
-            } else if (it.category != activeCategory_) {
-                continue;
-            }
-        }
         if (!q.isEmpty()) {
             const QString hay = (it.name + " " + it.titleZh + " " + it.description + " " + it.tags.join(' ') + " " + it.category).toLower();
             if (!hay.contains(q)) continue;
@@ -999,699 +983,282 @@ void ToolLibraryPage::buildToolsGrid(bool customOnly) {
         filtered.push_back(it);
     }
 
-    if (filtered.empty()) {
-        auto* emptyBox = new QFrame(centerWrap_);
-        emptyBox->setObjectName("toolLibEmptyCard");
-        emptyBox->setStyleSheet(QString("#toolLibEmptyCard { background:%1; border:1px dashed %2; border-radius:14px; }")
-                                    .arg(th.dark ? QString("#151821") : QString("#FFFFFF"),
-                                         th.dark ? QString("#2B3040") : QString("#D6DBE5")));
-        auto* el = new QVBoxLayout(emptyBox);
-        el->setContentsMargins(24, 28, 24, 28);
-        el->setSpacing(10);
-        el->setAlignment(Qt::AlignCenter);
+    const int cols = qMax(1, lastGridCols_);
+    auto addCodexSection = [&](const QString& title, const std::vector<ManagedToolItem>& items) {
+        auto* secWrap = new QWidget(bodyHost_);
+        secWrap->setStyleSheet("background: transparent;");
+        auto* vl = new QVBoxLayout(secWrap);
+        vl->setContentsMargins(0, 0, 0, 0);
+        vl->setSpacing(10);
 
-        auto* msg = new QLabel(
-            customOnly
-                ? "还没有注册任何自定义工具。点击右上角「+ 新建工具」即可添加本地 PowerShell 命令或 HTTP/Webhook 接口，注册后智能体即可按需自查使用。"
-                : "当前筛选条件下没有匹配的工具。",
-            emptyBox);
-        msg->setWordWrap(true);
-        msg->setAlignment(Qt::AlignCenter);
-        msg->setStyleSheet(QString("font-size:12.5px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
-        el->addWidget(msg);
+        auto* hLbl = new QLabel(title, secWrap);
+        hLbl->setStyleSheet(QString("font-size:13.5px; font-weight:500; color:%1; background:transparent;").arg(th.inkPrimary.name()));
+        vl->addWidget(hLbl);
 
-        if (customOnly) {
-            auto* addBtn = new QPushButton("+ 新建自定义工具", emptyBox);
-            addBtn->setFixedHeight(32);
-            addBtn->setCursor(Qt::PointingHandCursor);
-            addBtn->setStyleSheet(QString(
-                "QPushButton { background:%1; color:%2; border:none; border-radius:9px; padding:0 16px; font-size:12px; font-weight:600; }"
-                "QPushButton:hover { background:%3; }"
-            ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name()));
-            connect(addBtn, &QPushButton::clicked, this, [this]() { openCustomToolEditor(std::nullopt); });
-            el->addWidget(addBtn, 0, Qt::AlignCenter);
+        auto* hairline = new QFrame(secWrap);
+        hairline->setFixedHeight(1);
+        hairline->setStyleSheet(QString("background:%1; border:none;").arg(th.dark ? QString("#222227") : QString("#EAECEF")));
+        vl->addWidget(hairline);
+
+        auto* gridHost = new QWidget(secWrap);
+        gridHost->setStyleSheet("background: transparent;");
+        auto* grid = new QGridLayout(gridHost);
+        grid->setContentsMargins(0, 4, 0, 0);
+        grid->setHorizontalSpacing(24);
+        grid->setVerticalSpacing(6);
+        for (int c = 0; c < cols; ++c) grid->setColumnStretch(c, 1);
+
+        for (size_t i = 0; i < items.size(); ++i) {
+            grid->addWidget(createToolCard(items[i]), static_cast<int>(i) / cols, static_cast<int>(i) % cols);
         }
-        contentLay_->addWidget(emptyBox);
+        if (cols == 2 && (items.size() % 2 == 1)) {
+            grid->addWidget(makeToolGridSpacer(gridHost), static_cast<int>(items.size()) / 2, 1);
+        }
+        vl->addWidget(gridHost);
+        contentLay_->addWidget(secWrap);
+    };
+
+    if (filtered.empty()) {
+        auto* msg = new QLabel(
+            customOnly ? "暂无自定义工具。点击右上角「+」即可新建 CLI 或 HTTP 工具。" : "没有匹配的工具。",
+            bodyHost_);
+        msg->setStyleSheet(QString("font-size:12.5px; color:%1; padding:18px 2px; background:transparent;").arg(th.inkMuted.name()));
+        contentLay_->addWidget(msg);
         return;
     }
 
-    auto* gridHost = new QWidget(centerWrap_);
-    gridHost->setStyleSheet("background: transparent;");
-    auto* grid = new QGridLayout(gridHost);
-    grid->setContentsMargins(0, 0, 0, 0);
-    grid->setHorizontalSpacing(14);
-    grid->setVerticalSpacing(14);
-    const int cols = qMax(1, lastGridCols_);
-    for (int c = 0; c < cols; ++c) grid->setColumnStretch(c, 1);
-
-    for (size_t i = 0; i < filtered.size(); ++i) {
-        grid->addWidget(createToolCard(filtered[i]), static_cast<int>(i) / cols, static_cast<int>(i) % cols);
+    if (!customOnly && q.isEmpty()) {
+        const QStringList catOrder = {"workspace", "system", "web", "context", "custom"};
+        for (const QString& catKey : catOrder) {
+            std::vector<ManagedToolItem> grp;
+            for (const auto& it : filtered) {
+                const bool isCust = (it.sourceKind == "custom_shell" || it.sourceKind == "custom_http");
+                if (catKey == "custom" ? isCust : (!isCust && it.category == catKey)) grp.push_back(it);
+            }
+            if (!grp.empty()) addCodexSection(ToolLibrary::categoryLabelZh(catKey), grp);
+        }
+    } else {
+        addCodexSection(customOnly ? "自定义工具" : "匹配结果", filtered);
     }
-    contentLay_->addWidget(gridHost);
 }
 
 QWidget* ToolLibraryPage::createToolCard(const ManagedToolItem& item) {
     const auto& th = theme_;
     const bool isCustom = item.customRecord.has_value();
 
-    auto* card = new QFrame(centerWrap_);
-    card->setObjectName("toolLibCard");
-    card->setMinimumHeight(168);
-    card->setStyleSheet(QString(
-        "#toolLibCard { background:%1; border:1px solid %2; border-radius:14px; }"
-        "#toolLibCard:hover { border-color:%3; }"
-    ).arg(th.dark ? QString("#161820") : QString("#FFFFFF"),
-          item.enabled ? (th.dark ? QString("#252936") : QString("#E8EBF1"))
-                       : (th.dark ? QString("#1E2029") : QString("#EEF0F4")),
-          th.borderHover.name()));
+    auto* rowCard = new CodexToolRow(th, [this, item, isCustom]() {
+        if (isCustom) openCustomToolEditor(*item.customRecord);
+        else openToolDetailDialog(item);
+    }, bodyHost_);
 
-    auto* vl = new QVBoxLayout(card);
-    vl->setContentsMargins(15, 13, 15, 12);
-    vl->setSpacing(8);
+    auto* row = new QHBoxLayout(rowCard);
+    row->setContentsMargins(8, 10, 10, 10);
+    row->setSpacing(12);
 
-    // Row 1: Icon + Title + monospace name + ToggleSwitch
-    auto* r1 = new QHBoxLayout();
-    r1->setSpacing(9);
+    row->addWidget(new CodexToolGlossyIcon(item.category, item.sourceKind, item.enabled, rowCard), 0, Qt::AlignVCenter);
 
-    auto* ico = new QLabel(card);
-    ico->setFixedSize(32, 32);
-    ico->setAlignment(Qt::AlignCenter);
-    ico->setPixmap(renderVectorPixmap(
-        categoryIconId(item.category, item.sourceKind),
-        15,
-        item.enabled ? th.inkPrimary : th.inkMuted,
-        1.65));
-    ico->setStyleSheet(QString("background:%1; border-radius:9px;").arg(th.surfaceSubtle.name()));
-    r1->addWidget(ico);
+    auto* mid = new QVBoxLayout();
+    mid->setContentsMargins(0, 0, 0, 0);
+    mid->setSpacing(2);
 
-    auto* titleCol = new QVBoxLayout();
-    titleCol->setContentsMargins(0, 0, 0, 0);
-    titleCol->setSpacing(1);
-
-    auto* titleLbl = new ToolElidedLabel(item.titleZh, card);
-    titleLbl->setStyleSheet(QString("font-size:13.5px; font-weight:700; color:%1; background:transparent;")
+    auto* titleLbl = new ToolElidedLabel(item.titleZh, rowCard);
+    titleLbl->setStyleSheet(QString("font-size:13.5px; font-weight:600; color:%1; background:transparent;")
                                 .arg(item.enabled ? th.inkPrimary.name() : th.inkMuted.name()));
-    auto* nameLbl = new ToolElidedLabel(item.name, card);
-    nameLbl->setStyleSheet(QString("font-family:'Cascadia Mono','Consolas',monospace; font-size:10.5px; color:%1; background:transparent;")
-                               .arg(th.inkMuted.name()));
-    titleCol->addWidget(titleLbl);
-    titleCol->addWidget(nameLbl);
-    r1->addLayout(titleCol, 1);
+    mid->addWidget(titleLbl);
 
-    auto* sw = new ToggleSwitch(card);
-    sw->setChecked(item.enabled);
-    sw->setToolTip(item.enabled ? "已启用（点击停用，停用后智能体无法查询或调用）" : "已停用（点击重新启用）");
-    sw->setColors(th.dark ? QColor("#2D3242") : QColor("#D5D9E2"),
-                  th.dark ? QColor("#F4F4F5") : QColor("#18181B"),
-                  th.dark ? QColor("#111318") : QColor("#FFFFFF"));
-    connect(sw, &QAbstractButton::toggled, this, [this, item](bool checked) {
-        if (item.customRecord.has_value()) {
-            CustomToolRecord rec = *item.customRecord;
-            rec.enabled = checked;
-            storage_->saveCustomTool(rec);
-        } else {
-            auto policies = ToolLibrary::loadBuiltInPolicies(storage_);
-            auto pol = policies.value(item.name);
-            pol.enabled = checked;
-            ToolLibrary::setBuiltInPolicy(storage_, item.name, pol);
-        }
-        refreshLibrary();
-        emit libraryPolicyChanged();
-    });
-    r1->addWidget(sw, 0, Qt::AlignTop);
-    vl->addLayout(r1);
-
-    // Row 2: Description
-    QString desc = item.description.trimmed();
-    if (desc.size() > 74) desc = desc.left(73) + "…";
-    auto* descLbl = new QLabel(desc, card);
-    descLbl->setWordWrap(true);
-    descLbl->setStyleSheet(QString("font-size:11.5px; line-height:1.45; color:%1; background:transparent;")
+    auto* descLbl = new ToolElidedLabel(item.description.trimmed(), rowCard);
+    descLbl->setStyleSheet(QString("font-size:12px; color:%1; background:transparent;")
                                .arg(item.enabled ? th.inkSecondary.name() : th.inkMuted.name()));
-    vl->addWidget(descLbl);
+    mid->addWidget(descLbl);
+    row->addLayout(mid, 1);
 
-    // Row 3: Calm metadata pills
-    auto* pills = new QHBoxLayout();
-    pills->setSpacing(5);
-
-    auto addPill = [&](const QString& text, const QString& fg, const QString& bg) {
-        auto* p = new QLabel(text, card);
-        p->setStyleSheet(QString("font-size:10.5px; font-weight:500; color:%1; background:%2; border-radius:5px; padding:2px 7px;")
-                             .arg(fg, bg));
-        pills->addWidget(p);
-    };
-
-    addPill(ToolLibrary::categoryLabelZh(item.category), th.inkSecondary.name(), th.surfaceSubtle.name());
-
-    if (item.safetyLevel == "high_risk") {
-        addPill("高危审批",
-                th.dark ? QColor("#FCA5A5").name() : QColor("#B91C1C").name(),
-                th.dark ? QString("#2E1A1E") : QString("#FEF2F2"));
-    } else if (item.safetyLevel == "workspace_write") {
-        addPill("工作区写入",
-                th.dark ? QColor("#FCD34D").name() : QColor("#92400E").name(),
-                th.dark ? QString("#2C2415") : QString("#FFFBEB"));
+    // Whisper-quiet Codex right checkmark (click row for schema, supply mode, approval override & toggle!)
+    if (item.enabled) {
+        auto* chk = new QLabel(rowCard);
+        chk->setFixedSize(16, 16);
+        chk->setAlignment(Qt::AlignCenter);
+        chk->setPixmap(renderVectorPixmap(IconId::Check, 13, th.inkMuted, 1.8));
+        chk->setToolTip("已启用（点击查看详情与权限设置）");
+        chk->setStyleSheet("background: transparent;");
+        chk->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        row->addWidget(chk, 0, Qt::AlignVCenter);
     } else {
-        addPill("只读", th.inkSecondary.name(), th.surfaceSubtle.name());
+        auto* off = new QLabel("停用", rowCard);
+        off->setStyleSheet(QString("font-size:11px; color:%1; background:transparent;").arg(th.inkMuted.name()));
+        row->addWidget(off, 0, Qt::AlignVCenter);
     }
-
-    if (isCustom) {
-        addPill(item.sourceKind == "custom_http" ? "HTTP" : "CLI",
-                th.dark ? QColor("#93C5FD").name() : QColor("#1D4ED8").name(),
-                th.dark ? QString("#182438") : QString("#EFF6FF"));
-    } else if (item.callCount > 0) {
-        addPill(QString("已调用 %1 次").arg(item.callCount), th.inkMuted.name(), th.surfaceSubtle.name());
-    }
-    pills->addStretch(1);
-    vl->addLayout(pills);
-
-    vl->addStretch(1);
-
-    // Row 4: Supply mode + Approval override + Detail/Edit actions
-    auto* foot = new QHBoxLayout();
-    foot->setSpacing(6);
-
-    auto* modeBtn = new QPushButton(item.alwaysLoaded ? "常驻直连" : "按需自查", card);
-    modeBtn->setFixedHeight(24);
-    modeBtn->setCursor(Qt::PointingHandCursor);
-    modeBtn->setToolTip(item.alwaysLoaded
-                            ? "当前每轮直供模型，点击切换为「按需自查」（零预装载省上下文）"
-                            : "当前为「按需自查」（智能体调用 search_tools 自行激活），点击可置顶为「常驻直连」");
-    modeBtn->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:6px; padding:0 8px; font-size:11px; font-weight:%4; }"
-        "QPushButton:hover { border-color:%5; }"
-    ).arg(item.alwaysLoaded ? (th.dark ? QString("#1D2A3F") : QString("#EFF6FF")) : QString("transparent"),
-          item.alwaysLoaded ? (th.dark ? QString("#93C5FD") : QString("#1D4ED8")) : th.inkSecondary.name(),
-          item.alwaysLoaded ? (th.dark ? QString("#2B4166") : QString("#BFDBFE")) : th.border.name(),
-          item.alwaysLoaded ? "600" : "500",
-          th.borderHover.name()));
-    connect(modeBtn, &QPushButton::clicked, this, [this, item]() {
-        const bool nextAlways = !item.alwaysLoaded;
-        if (item.customRecord.has_value()) {
-            CustomToolRecord rec = *item.customRecord;
-            rec.alwaysLoaded = nextAlways;
-            storage_->saveCustomTool(rec);
-        } else {
-            auto policies = ToolLibrary::loadBuiltInPolicies(storage_);
-            auto pol = policies.value(item.name);
-            pol.alwaysLoaded = nextAlways;
-            ToolLibrary::setBuiltInPolicy(storage_, item.name, pol);
-        }
-        refreshLibrary();
-        emit libraryPolicyChanged();
-    });
-    foot->addWidget(modeBtn);
-
-    auto* permBtn = new QPushButton(ToolLibrary::approvalLabelZh(item.approvalOverride) + " ▾", card);
-    permBtn->setFixedHeight(24);
-    permBtn->setCursor(Qt::PointingHandCursor);
-    permBtn->setToolTip("为此工具设置独立审批策略");
-    permBtn->setStyleSheet(QString(
-        "QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:6px; padding:0 8px; font-size:11px; }"
-        "QPushButton:hover { background:%3; color:%4; }"
-    ).arg(th.inkSecondary.name(), th.border.name(), th.surfaceHover.name(), th.inkPrimary.name()));
-    connect(permBtn, &QPushButton::clicked, this, [this, item, permBtn]() {
-        CleanMenu m(theme_, this);
-        m.setMinCardWidth(164);
-        m.addSectionTitle("单工具权限覆写");
-        const std::vector<std::pair<QString, QString>> opts = {
-            {"inherit", "跟随全局策略"},
-            {"auto",    "强制自动放行"},
-            {"ask",     "每次执行前审批"},
-            {"deny",    "禁止智能体调用"}
-        };
-        for (const auto& [code, lbl] : opts) {
-            QAction* a = m.addAction(lbl);
-            a->setCheckable(true);
-            a->setChecked(item.approvalOverride == code);
-            connect(a, &QAction::triggered, this, [this, item, code]() {
-                if (item.customRecord.has_value()) {
-                    CustomToolRecord rec = *item.customRecord;
-                    rec.approvalOverride = code;
-                    storage_->saveCustomTool(rec);
-                } else {
-                    auto policies = ToolLibrary::loadBuiltInPolicies(storage_);
-                    auto pol = policies.value(item.name);
-                    pol.approvalOverride = code;
-                    ToolLibrary::setBuiltInPolicy(storage_, item.name, pol);
-                }
-                refreshLibrary();
-                emit libraryPolicyChanged();
-            });
-        }
-        m.execAlignedBelow(permBtn, false, 4);
-    });
-    foot->addWidget(permBtn);
-
-    foot->addStretch(1);
-
-    if (isCustom) {
-        auto* editBtn = new QPushButton("编辑", card);
-        editBtn->setFixedHeight(24);
-        editBtn->setCursor(Qt::PointingHandCursor);
-        editBtn->setStyleSheet(QString(
-            "QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:6px; padding:0 9px; font-size:11px; }"
-            "QPushButton:hover { background:%3; color:%4; }"
-        ).arg(th.inkSecondary.name(), th.border.name(), th.surfaceHover.name(), th.inkPrimary.name()));
-        connect(editBtn, &QPushButton::clicked, this, [this, rec = *item.customRecord]() {
-            openCustomToolEditor(rec);
-        });
-        foot->addWidget(editBtn);
-
-        auto* delBtn = new QPushButton(card);
-        delBtn->setFixedSize(24, 24);
-        delBtn->setCursor(Qt::PointingHandCursor);
-        delBtn->setToolTip("删除此自定义工具");
-        delBtn->setIcon(renderVectorIcon(IconId::Trash, th.inkMuted, 12));
-        delBtn->setStyleSheet(QString(
-            "QPushButton { background:transparent; border:1px solid %1; border-radius:6px; }"
-            "QPushButton:hover { background:%2; }"
-        ).arg(th.border.name(), th.surfaceHover.name()));
-        connect(delBtn, &QPushButton::clicked, this, [this, rec = *item.customRecord]() {
-            deleteCustomTool(rec);
-        });
-        foot->addWidget(delBtn);
-    } else {
-        auto* infoBtn = new QPushButton("Schema", card);
-        infoBtn->setFixedHeight(24);
-        infoBtn->setCursor(Qt::PointingHandCursor);
-        infoBtn->setStyleSheet(QString(
-            "QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:6px; padding:0 9px; font-size:11px; }"
-            "QPushButton:hover { background:%3; color:%4; }"
-        ).arg(th.inkSecondary.name(), th.border.name(), th.surfaceHover.name(), th.inkPrimary.name()));
-        connect(infoBtn, &QPushButton::clicked, this, [this, item]() { openToolDetailDialog(item); });
-        foot->addWidget(infoBtn);
-    }
-
-    vl->addLayout(foot);
-    return card;
+    return rowCard;
 }
 
 void ToolLibraryPage::buildMcpView() {
     const auto& th = theme_;
     const QString q = searchEd_ ? searchEd_->text().trimmed().toLower() : QString();
-
-    auto* hdr = new QHBoxLayout();
-    hdr->setSpacing(8);
-    auto* t = new QLabel("MCP 外部工具服务（零预载按需激活）", centerWrap_);
-    t->setStyleSheet(QString("font-size:15px; font-weight:700; color:%1; background:transparent;").arg(th.inkPrimary.name()));
-
-    auto* installBtn = new QPushButton("+ 从 GitHub / JSON 安装", centerWrap_);
-    installBtn->setFixedHeight(30);
-    installBtn->setCursor(Qt::PointingHandCursor);
-    installBtn->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:none; border-radius:8px; padding:0 13px; font-size:12px; font-weight:600; }"
-        "QPushButton:hover { background:%3; }"
-    ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name()));
-    connect(installBtn, &QPushButton::clicked, this, [this]() { openExtensionInstaller(0); });
-
-    auto* cfgBtn = new QPushButton("手动管理 MCP…", centerWrap_);
-    cfgBtn->setFixedHeight(30);
-    cfgBtn->setCursor(Qt::PointingHandCursor);
-    cfgBtn->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:0 12px; font-size:12px; font-weight:500; }"
-        "QPushButton:hover { background:%4; border-color:%5; }"
-    ).arg(th.dark ? QString("#161820") : QString("#FFFFFF"),
-          th.inkPrimary.name(),
-          th.dark ? QString("#252936") : QString("#E5E7EB"),
-          th.surfaceHover.name(),
-          th.borderHover.name()));
-    connect(cfgBtn, &QPushButton::clicked, this, [this]() {
-        McpManagerDialog dlg(theme_, storage_, this);
-        dlg.exec();
-        refreshLibrary();
-        emit libraryPolicyChanged();
-    });
-    hdr->addWidget(t);
-    hdr->addStretch(1);
-    hdr->addWidget(installBtn);
-    hdr->addWidget(cfgBtn);
-    contentLay_->addLayout(hdr);
-
     const auto mcps = McpClientManager::loadServers(storage_);
     std::vector<McpServerConfig> filtered;
     for (const auto& m : mcps) {
-        if (!q.isEmpty() && !(m.name + " " + m.commandOrUrl + " " + m.args + " " + m.transport + " " + m.sourceUrl).toLower().contains(q)) continue;
+        if (!q.isEmpty() && !(m.name + " " + m.commandOrUrl + " " + m.args + " " + m.transport).toLower().contains(q)) continue;
         filtered.push_back(m);
     }
 
+    auto* secWrap = new QWidget(bodyHost_);
+    secWrap->setStyleSheet("background: transparent;");
+    auto* vl = new QVBoxLayout(secWrap);
+    vl->setContentsMargins(0, 0, 0, 0);
+    vl->setSpacing(10);
+
+    auto* hLbl = new QLabel("MCP 服务", secWrap);
+    hLbl->setStyleSheet(QString("font-size:13.5px; font-weight:500; color:%1; background:transparent;").arg(th.inkPrimary.name()));
+    vl->addWidget(hLbl);
+
+    auto* hairline = new QFrame(secWrap);
+    hairline->setFixedHeight(1);
+    hairline->setStyleSheet(QString("background:%1; border:none;").arg(th.dark ? QString("#222227") : QString("#EAECEF")));
+    vl->addWidget(hairline);
+
     if (filtered.empty()) {
-        auto* card = new QFrame(centerWrap_);
-        card->setObjectName("toolMcpEmpty");
-        card->setStyleSheet(QString("#toolMcpEmpty { background:%1; border:1px dashed %2; border-radius:14px; }")
-                                .arg(th.dark ? QString("#161820") : QString("#FFFFFF"),
-                                     th.dark ? QString("#2B3040") : QString("#D8DCE6")));
-        auto* cl = new QVBoxLayout(card);
-        cl->setContentsMargins(20, 24, 20, 24);
-        cl->setSpacing(10);
-        auto* msg = new QLabel("尚未安装 MCP 服务器。点击「+ 从 GitHub / JSON 安装」粘贴 GitHub 仓库（如 https://github.com/morluto/rea）或标准 mcpServers JSON，同步后所有工具会以零预载方式接入智能体。", card);
-        msg->setWordWrap(true);
-        msg->setStyleSheet(QString("font-size:12.5px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
-        cl->addWidget(msg);
-        contentLay_->addWidget(card);
+        auto* msg = new QLabel("暂无 MCP 服务，点击右上角「+」即可安装或手动配置。", secWrap);
+        msg->setStyleSheet(QString("font-size:12.5px; color:%1; padding:18px 2px; background:transparent;").arg(th.inkMuted.name()));
+        vl->addWidget(msg);
+        contentLay_->addWidget(secWrap);
         return;
     }
 
-    auto* gridHost = new QWidget(centerWrap_);
+    const int cols = qMax(1, lastGridCols_);
+    auto* gridHost = new QWidget(secWrap);
     gridHost->setStyleSheet("background: transparent;");
     auto* grid = new QGridLayout(gridHost);
-    grid->setContentsMargins(0, 0, 0, 0);
-    grid->setHorizontalSpacing(14);
-    grid->setVerticalSpacing(14);
-    const int cols = qMax(1, qMin(2, lastGridCols_));
+    grid->setContentsMargins(0, 4, 0, 0);
+    grid->setHorizontalSpacing(24);
+    grid->setVerticalSpacing(6);
     for (int c = 0; c < cols; ++c) grid->setColumnStretch(c, 1);
 
     for (size_t i = 0; i < filtered.size(); ++i) {
         const auto& m = filtered[i];
         const auto cachedTools = McpClientManager::loadCachedTools(storage_, m.id);
-        const auto rt = McpClientManager::instance().runtimeState(m.id);
+        auto* rowCard = new CodexToolRow(th, [this, srv = m]() {
+            if (!srv.pluginId.trimmed().isEmpty()) emit openPluginsPageRequested(srv.pluginId);
+            else openMcpServerToolsDialog(srv);
+        }, gridHost);
 
-        auto* card = new QFrame(gridHost);
-        card->setObjectName("toolMcpCard");
-        card->setStyleSheet(QString(
-            "#toolMcpCard { background:%1; border:1px solid %2; border-radius:14px; }"
-            "#toolMcpCard:hover { border-color:%3; }"
-        ).arg(th.dark ? QString("#161820") : QString("#FFFFFF"),
-              th.dark ? QString("#252936") : QString("#E8EBF1"),
-              th.borderHover.name()));
-        auto* cl = new QVBoxLayout(card);
-        cl->setContentsMargins(15, 13, 15, 12);
-        cl->setSpacing(8);
+        auto* row = new QHBoxLayout(rowCard);
+        row->setContentsMargins(8, 10, 10, 10);
+        row->setSpacing(12);
 
-        // Row 1: Icon + Name + ToggleSwitch
-        auto* r1 = new QHBoxLayout();
-        r1->setSpacing(9);
-        auto* ic = new QLabel(card);
-        ic->setFixedSize(30, 30);
-        ic->setAlignment(Qt::AlignCenter);
-        ic->setPixmap(renderVectorPixmap(IconId::Plug, 14, m.enabled ? th.inkPrimary : th.inkMuted, 1.65));
-        ic->setStyleSheet(QString("background:%1; border-radius:8px;").arg(th.surfaceSubtle.name()));
-        auto* nm = new ToolElidedLabel(m.name, card);
-        nm->setStyleSheet(QString("font-size:14px; font-weight:700; color:%1; background:transparent;")
+        row->addWidget(new CodexToolGlossyIcon("mcp", "mcp", m.enabled, rowCard), 0, Qt::AlignVCenter);
+
+        auto* mid = new QVBoxLayout();
+        mid->setContentsMargins(0, 0, 0, 0);
+        mid->setSpacing(2);
+        auto* nm = new ToolElidedLabel(m.name, rowCard);
+        nm->setStyleSheet(QString("font-size:13.5px; font-weight:600; color:%1; background:transparent;")
                               .arg(m.enabled ? th.inkPrimary.name() : th.inkMuted.name()));
-        auto* sw = new ToggleSwitch(card);
-        sw->setChecked(m.enabled);
-        sw->setColors(th.dark ? QColor("#2D3242") : QColor("#D5D9E2"),
-                      th.dark ? QColor("#F4F4F5") : QColor("#18181B"),
-                      th.dark ? QColor("#111318") : QColor("#FFFFFF"));
-        connect(sw, &QAbstractButton::toggled, this, [this, sid = m.id](bool checked) {
-            auto all = McpClientManager::loadServers(storage_);
-            for (auto& s : all) {
-                if (s.id == sid) { s.enabled = checked; break; }
-            }
-            if (!checked) McpClientManager::instance().disconnectServer(sid);
-            McpClientManager::saveServers(storage_, all);
-            refreshLibrary();
-            emit libraryPolicyChanged();
-        });
-        r1->addWidget(ic);
-        r1->addWidget(nm, 1);
-        r1->addWidget(sw);
-        cl->addLayout(r1);
+        mid->addWidget(nm);
 
-        // Row 2: Command / URL + optional GitHub provenance
-        const QString cmdLine = m.args.isEmpty()
-                                    ? QString("%1 · %2").arg(m.transport.toUpper(), m.commandOrUrl)
-                                    : QString("%1 · %2 %3").arg(m.transport.toUpper(), m.commandOrUrl, m.args);
-        auto* tgt = new ToolElidedLabel(cmdLine, card);
-        tgt->setToolTip(cmdLine);
-        tgt->setStyleSheet(QString("font-family:'Cascadia Mono','Consolas',monospace; font-size:11px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
-        cl->addWidget(tgt);
+        const QString sub = QString("%1 · %2 个工具%3")
+                                .arg(m.transport.toUpper())
+                                .arg(cachedTools.size())
+                                .arg(m.pluginId.trimmed().isEmpty() ? QString() : QString(" · 由插件托管"));
+        auto* subLbl = new ToolElidedLabel(sub, rowCard);
+        subLbl->setStyleSheet(QString("font-size:12px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
+        mid->addWidget(subLbl);
+        row->addLayout(mid, 1);
 
-        // Row 3: Status & metadata pills
-        auto* pills = new QHBoxLayout();
-        pills->setSpacing(6);
-        QString statusTxt, stFg, stBg;
-        if (rt.status == "error") {
-            statusTxt = "连接失败";
-            stFg = th.dark ? QString("#FCA5A5") : QString("#B91C1C");
-            stBg = th.dark ? QString("#2E1A1E") : QString("#FEF2F2");
-        } else if (rt.status == "connected") {
-            statusTxt = QString("已连接 · %1 工具").arg(cachedTools.size());
-            stFg = th.dark ? QString("#6EE7B7") : QString("#059669");
-            stBg = th.dark ? QString("#132A23") : QString("#ECFDF5");
-        } else if (!cachedTools.empty()) {
-            statusTxt = QString("已缓存 · %1 工具（按需）").arg(cachedTools.size());
-            stFg = th.dark ? QString("#93C5FD") : QString("#1D4ED8");
-            stBg = th.dark ? QString("#182438") : QString("#EFF6FF");
-        } else {
-            statusTxt = "未同步工具";
-            stFg = th.inkMuted.name();
-            stBg = th.surfaceSubtle.name();
+        if (m.enabled) {
+            auto* chk = new QLabel(rowCard);
+            chk->setFixedSize(16, 16);
+            chk->setAlignment(Qt::AlignCenter);
+            chk->setPixmap(renderVectorPixmap(IconId::Check, 13, th.inkMuted, 1.8));
+            chk->setStyleSheet("background: transparent;");
+            chk->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+            row->addWidget(chk, 0, Qt::AlignVCenter);
         }
-        auto* stPill = new QLabel(statusTxt, card);
-        if (!rt.lastError.isEmpty()) stPill->setToolTip(rt.lastError);
-        stPill->setStyleSheet(QString("font-size:10.5px; font-weight:600; color:%1; background:%2; border-radius:5px; padding:2px 7px;").arg(stFg, stBg));
-        pills->addWidget(stPill);
-
-        if (!m.sourceUrl.isEmpty()) {
-            const QString srcTag = m.sourceUrl.contains("github.com", Qt::CaseInsensitive) ? "GitHub"
-                                 : (m.sourceUrl == "json" ? "JSON" : "本地");
-            auto* sp = new QLabel(srcTag, card);
-            sp->setToolTip(m.sourceUrl);
-            sp->setStyleSheet(QString("font-size:10.5px; color:%1; background:%2; border-radius:5px; padding:2px 7px;")
-                                  .arg(th.inkSecondary.name(), th.surfaceSubtle.name()));
-            pills->addWidget(sp);
-        }
-        pills->addStretch(1);
-        cl->addLayout(pills);
-
-        // Row 4: Action bar (Sync Tools | View Tools | Approval Policy | Delete)
-        auto* foot = new QHBoxLayout();
-        foot->setSpacing(6);
-        const QString ghostBtnQss = QString(
-            "QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:6px; padding:0 9px; font-size:11px; }"
-            "QPushButton:hover { background:%3; color:%4; border-color:%5; }"
-        ).arg(th.inkSecondary.name(), th.border.name(), th.surfaceHover.name(), th.inkPrimary.name(), th.borderHover.name());
-
-        auto* syncBtn = new QPushButton("同步工具", card);
-        syncBtn->setFixedHeight(25);
-        syncBtn->setCursor(Qt::PointingHandCursor);
-        syncBtn->setStyleSheet(ghostBtnQss);
-        connect(syncBtn, &QPushButton::clicked, this, [this, srv = m, syncBtn]() {
-            syncBtn->setEnabled(false);
-            syncBtn->setText("同步中…");
-            QPointer<ToolLibraryPage> guard(this);
-            McpClientManager::instance().syncServerTools(storage_, srv, [guard, srv](McpSyncResult r) {
-                if (!guard) return;
-                guard->refreshLibrary();
-                emit guard->libraryPolicyChanged();
-                if (!r.ok) {
-                    QMessageBox::warning(guard, QString("MCP 同步失败 · %1").arg(srv.name), r.error);
-                }
-            });
-        });
-        foot->addWidget(syncBtn);
-
-        auto* viewToolsBtn = new QPushButton(QString("查看工具 (%1)").arg(cachedTools.size()), card);
-        viewToolsBtn->setFixedHeight(25);
-        viewToolsBtn->setCursor(Qt::PointingHandCursor);
-        viewToolsBtn->setStyleSheet(ghostBtnQss);
-        connect(viewToolsBtn, &QPushButton::clicked, this, [this, srv = m]() { openMcpServerToolsDialog(srv); });
-        foot->addWidget(viewToolsBtn);
-
-        auto* permBtn = new QPushButton(ToolLibrary::approvalLabelZh(m.approvalOverride) + " ▾", card);
-        permBtn->setFixedHeight(25);
-        permBtn->setCursor(Qt::PointingHandCursor);
-        permBtn->setStyleSheet(ghostBtnQss);
-        connect(permBtn, &QPushButton::clicked, this, [this, sid = m.id, curOv = m.approvalOverride, permBtn]() {
-            CleanMenu menu(theme_, this);
-            menu.setMinCardWidth(156);
-            menu.addSectionTitle("MCP 工具默认权限");
-            const std::vector<std::pair<QString, QString>> opts = {
-                {"inherit", "跟随全局策略"},
-                {"auto",    "自动放行非高危"},
-                {"ask",     "每次调用审批"},
-                {"deny",    "禁止智能体调用"}
-            };
-            for (const auto& [code, lbl] : opts) {
-                QAction* a = menu.addAction(lbl);
-                a->setCheckable(true);
-                a->setChecked(curOv == code);
-                connect(a, &QAction::triggered, this, [this, sid, code]() {
-                    auto all = McpClientManager::loadServers(storage_);
-                    for (auto& s : all) {
-                        if (s.id == sid) { s.approvalOverride = code; break; }
-                    }
-                    McpClientManager::saveServers(storage_, all);
-                    refreshLibrary();
-                    emit libraryPolicyChanged();
-                });
-            }
-            menu.execAlignedBelow(permBtn, false, 4);
-        });
-        foot->addWidget(permBtn);
-        foot->addStretch(1);
-
-        auto* delBtn = new QPushButton(card);
-        delBtn->setFixedSize(25, 25);
-        delBtn->setCursor(Qt::PointingHandCursor);
-        delBtn->setToolTip("卸载并删除此 MCP 连接器");
-        delBtn->setIcon(renderVectorIcon(IconId::Trash, th.inkMuted, 12));
-        delBtn->setStyleSheet(QString(
-            "QPushButton { background:transparent; border:1px solid %1; border-radius:6px; }"
-            "QPushButton:hover { background:%2; }"
-        ).arg(th.border.name(), th.surfaceHover.name()));
-        connect(delBtn, &QPushButton::clicked, this, [this, srv = m]() {
-            if (QMessageBox::question(this, "删除 MCP 连接",
-                                      QString("确认移除 MCP 服务器「%1」及其缓存的工具索引？").arg(srv.name),
-                                      QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes) return;
-            McpClientManager::instance().disconnectServer(srv.id);
-            McpClientManager::removeCachedToolsForServer(storage_, srv.id);
-            auto all = McpClientManager::loadServers(storage_);
-            all.erase(std::remove_if(all.begin(), all.end(), [&](const McpServerConfig& s) { return s.id == srv.id; }), all.end());
-            McpClientManager::saveServers(storage_, all);
-            refreshLibrary();
-            emit libraryPolicyChanged();
-        });
-        foot->addWidget(delBtn);
-
-        cl->addLayout(foot);
-        grid->addWidget(card, static_cast<int>(i) / cols, static_cast<int>(i) % cols);
+        grid->addWidget(rowCard, static_cast<int>(i) / cols, static_cast<int>(i) % cols);
     }
-    contentLay_->addWidget(gridHost);
+    if (cols == 2 && (filtered.size() % 2 == 1)) {
+        grid->addWidget(makeToolGridSpacer(gridHost), static_cast<int>(filtered.size()) / 2, 1);
+    }
+    vl->addWidget(gridHost);
+    contentLay_->addWidget(secWrap);
 }
 
 void ToolLibraryPage::buildSkillsView() {
     const auto& th = theme_;
     const QString q = searchEd_ ? searchEd_->text().trimmed().toLower() : QString();
-
-    const auto skills = discoverAvailableSkills(workspaceRoot_, dataDir_);
+    const auto skills = PluginManager::discoverEffectiveSkills(storage_, workspaceRoot_, dataDir_, true);
     std::vector<SkillEntry> filtered;
     for (const auto& sk : skills) {
-        if (!q.isEmpty() && !(sk.name + " " + sk.description + " " + sk.source + " " + sk.sourceUrl).toLower().contains(q)) continue;
+        if (!q.isEmpty() && !(sk.name + " " + sk.description + " " + sk.source).toLower().contains(q)) continue;
         filtered.push_back(sk);
     }
 
-    auto* hdr = new QHBoxLayout();
-    hdr->setSpacing(8);
-    auto* t = new QLabel("已安装 & 本地发现的 Skill 技能（智能体按需读取 SKILL.md）", centerWrap_);
-    t->setStyleSheet(QString("font-size:15px; font-weight:700; color:%1; background:transparent;").arg(th.inkPrimary.name()));
-    auto* cnt = new QLabel(QString("%1 个就绪").arg(filtered.size()), centerWrap_);
-    cnt->setStyleSheet(QString("font-size:11px; color:%1; background:%2; border:1px solid %3; border-radius:9px; padding:2px 9px;")
-                           .arg(th.inkSecondary.name(), th.surface.name(), th.border.name()));
-    auto* addSkillBtn = new QPushButton("+ 安装 Skill / GitHub 仓库", centerWrap_);
-    addSkillBtn->setFixedHeight(30);
-    addSkillBtn->setCursor(Qt::PointingHandCursor);
-    addSkillBtn->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:none; border-radius:8px; padding:0 13px; font-size:12px; font-weight:600; }"
-        "QPushButton:hover { background:%3; }"
-    ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name()));
-    connect(addSkillBtn, &QPushButton::clicked, this, [this]() { openExtensionInstaller(0); });
+    auto* secWrap = new QWidget(bodyHost_);
+    secWrap->setStyleSheet("background: transparent;");
+    auto* vl = new QVBoxLayout(secWrap);
+    vl->setContentsMargins(0, 0, 0, 0);
+    vl->setSpacing(10);
 
-    hdr->addWidget(t);
-    hdr->addWidget(cnt);
-    hdr->addStretch(1);
-    hdr->addWidget(addSkillBtn);
-    contentLay_->addLayout(hdr);
+    auto* hLbl = new QLabel("Skill 技能", secWrap);
+    hLbl->setStyleSheet(QString("font-size:13.5px; font-weight:500; color:%1; background:transparent;").arg(th.inkPrimary.name()));
+    vl->addWidget(hLbl);
+
+    auto* hairline = new QFrame(secWrap);
+    hairline->setFixedHeight(1);
+    hairline->setStyleSheet(QString("background:%1; border:none;").arg(th.dark ? QString("#222227") : QString("#EAECEF")));
+    vl->addWidget(hairline);
 
     if (filtered.empty()) {
-        auto* emp = new QLabel("暂未发现匹配的 Skill。点击右上角「+ 安装 Skill / GitHub 仓库」可从 GitHub 或本地目录一键安装。", centerWrap_);
-        emp->setWordWrap(true);
-        emp->setStyleSheet(QString("font-size:12.5px; color:%1; padding:18px 0; background:transparent;").arg(th.inkMuted.name()));
-        contentLay_->addWidget(emp);
+        auto* emp = new QLabel("暂无匹配的 Skill 技能。", secWrap);
+        emp->setStyleSheet(QString("font-size:12.5px; color:%1; padding:18px 2px; background:transparent;").arg(th.inkMuted.name()));
+        vl->addWidget(emp);
+        contentLay_->addWidget(secWrap);
         return;
     }
 
-    auto* gridHost = new QWidget(centerWrap_);
+    const int cols = qMax(1, lastGridCols_);
+    auto* gridHost = new QWidget(secWrap);
     gridHost->setStyleSheet("background: transparent;");
     auto* grid = new QGridLayout(gridHost);
-    grid->setContentsMargins(0, 0, 0, 0);
-    grid->setHorizontalSpacing(14);
-    grid->setVerticalSpacing(14);
-    const int cols = qMax(1, lastGridCols_);
+    grid->setContentsMargins(0, 4, 0, 0);
+    grid->setHorizontalSpacing(24);
+    grid->setVerticalSpacing(6);
     for (int c = 0; c < cols; ++c) grid->setColumnStretch(c, 1);
-
-    const QString installedRoot = QDir::cleanPath(QFileInfo(QDir(dataDir_).filePath("skills")).absoluteFilePath()).toLower() + "/";
 
     for (size_t i = 0; i < filtered.size(); ++i) {
         const auto& sk = filtered[i];
-        const bool canUninstall = !dataDir_.trimmed().isEmpty() &&
-                                  QDir::cleanPath(QFileInfo(sk.filePath).absoluteFilePath()).toLower().startsWith(installedRoot);
+        auto* rowCard = new CodexToolRow(th, [this, sk]() { openSkillViewerDialog(sk); }, gridHost);
+        auto* row = new QHBoxLayout(rowCard);
+        row->setContentsMargins(8, 10, 10, 10);
+        row->setSpacing(12);
 
-        auto* card = new QFrame(gridHost);
-        card->setObjectName("toolSkillCard");
-        card->setStyleSheet(QString(
-            "#toolSkillCard { background:%1; border:1px solid %2; border-radius:14px; }"
-            "#toolSkillCard:hover { border-color:%3; }"
-        ).arg(th.dark ? QString("#161820") : QString("#FFFFFF"),
-              th.dark ? QString("#252936") : QString("#E8EBF1"),
-              th.borderHover.name()));
-        auto* cl = new QVBoxLayout(card);
-        cl->setContentsMargins(15, 13, 15, 12);
-        cl->setSpacing(6);
+        row->addWidget(new CodexToolGlossyIcon("skill", "skill", true, rowCard), 0, Qt::AlignVCenter);
 
-        auto* r1 = new QHBoxLayout();
-        auto* ic = new QLabel(card);
-        ic->setFixedSize(28, 28);
-        ic->setAlignment(Qt::AlignCenter);
-        ic->setPixmap(renderVectorPixmap(IconId::Zap, 14, th.inkPrimary, 1.6));
-        ic->setStyleSheet(QString("background:%1; border-radius:8px;").arg(th.surfaceSubtle.name()));
-        auto* nm = new ToolElidedLabel(sk.name, card);
-        nm->setStyleSheet(QString("font-size:13.5px; font-weight:700; color:%1; background:transparent;").arg(th.inkPrimary.name()));
-        auto* src = new QLabel(sk.source, card);
-        src->setStyleSheet(QString("font-size:10.5px; font-weight:600; color:%1; background:%2; border-radius:5px; padding:2px 7px;")
-                               .arg(canUninstall ? (th.dark ? QString("#6EE7B7") : QString("#059669")) : th.inkSecondary.name(),
-                                    canUninstall ? (th.dark ? QString("#132A23") : QString("#ECFDF5")) : th.surfaceSubtle.name()));
-        r1->addWidget(ic);
-        r1->addWidget(nm, 1);
-        r1->addWidget(src);
-        cl->addLayout(r1);
+        auto* mid = new QVBoxLayout();
+        mid->setContentsMargins(0, 0, 0, 0);
+        mid->setSpacing(2);
+        auto* nm = new ToolElidedLabel(sk.name, rowCard);
+        nm->setStyleSheet(QString("font-size:13.5px; font-weight:600; color:%1; background:transparent;").arg(th.inkPrimary.name()));
+        mid->addWidget(nm);
 
-        QString desc = sk.description.trimmed().isEmpty() ? sk.filePath : sk.description.trimmed();
-        if (desc.size() > 84) desc = desc.left(83) + "…";
-        auto* dl = new QLabel(desc, card);
-        dl->setWordWrap(true);
-        dl->setStyleSheet(QString("font-size:11.5px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
-        cl->addWidget(dl);
-        cl->addStretch(1);
+        auto* dl = new ToolElidedLabel(sk.description.trimmed().isEmpty() ? sk.filePath : sk.description.trimmed(), rowCard);
+        dl->setStyleSheet(QString("font-size:12px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
+        mid->addWidget(dl);
+        row->addLayout(mid, 1);
 
-        auto* pathL = new ToolElidedLabel(sk.sourceUrl.isEmpty() ? sk.filePath : sk.sourceUrl, card);
-        pathL->setToolTip(sk.filePath);
-        pathL->setStyleSheet(QString("font-family:'Cascadia Mono','Consolas',monospace; font-size:10.5px; color:%1; background:transparent;").arg(th.inkMuted.name()));
-        cl->addWidget(pathL);
+        auto* chk = new QLabel(rowCard);
+        chk->setFixedSize(16, 16);
+        chk->setAlignment(Qt::AlignCenter);
+        chk->setPixmap(renderVectorPixmap(IconId::Check, 13, th.inkMuted, 1.8));
+        chk->setStyleSheet("background: transparent;");
+        chk->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        row->addWidget(chk, 0, Qt::AlignVCenter);
 
-        auto* foot = new QHBoxLayout();
-        foot->setSpacing(6);
-        auto* viewBtn = new QPushButton("查看指令", card);
-        viewBtn->setFixedHeight(24);
-        viewBtn->setCursor(Qt::PointingHandCursor);
-        viewBtn->setStyleSheet(QString(
-            "QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:6px; padding:0 9px; font-size:11px; }"
-            "QPushButton:hover { background:%3; color:%4; }"
-        ).arg(th.inkSecondary.name(), th.border.name(), th.surfaceHover.name(), th.inkPrimary.name()));
-        connect(viewBtn, &QPushButton::clicked, this, [this, sk]() { openSkillViewerDialog(sk); });
-        foot->addWidget(viewBtn);
-        foot->addStretch(1);
-
-        if (canUninstall) {
-            auto* unBtn = new QPushButton("卸载", card);
-            unBtn->setFixedHeight(24);
-            unBtn->setCursor(Qt::PointingHandCursor);
-            unBtn->setStyleSheet(QString(
-                "QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:6px; padding:0 9px; font-size:11px; }"
-                "QPushButton:hover { background:%3; }"
-            ).arg(th.dark ? QString("#FCA5A5") : QString("#DC2626"), th.border.name(), th.surfaceHover.name()));
-            connect(unBtn, &QPushButton::clicked, this, [this, sk]() {
-                if (QMessageBox::question(this, "卸载 Skill",
-                                          QString("确认卸载已安装的 Skill「%1」？\n将删除目录：%2")
-                                              .arg(sk.name, QFileInfo(sk.filePath).absolutePath()),
-                                          QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes) return;
-                QString err;
-                if (!ExtensionInstaller::uninstallSkill(dataDir_, sk.filePath, &err)) {
-                    QMessageBox::warning(this, "卸载失败", err);
-                    return;
-                }
-                refreshLibrary();
-                emit libraryPolicyChanged();
-            });
-            foot->addWidget(unBtn);
-        }
-        cl->addLayout(foot);
-
-        grid->addWidget(card, static_cast<int>(i) / cols, static_cast<int>(i) % cols);
+        grid->addWidget(rowCard, static_cast<int>(i) / cols, static_cast<int>(i) % cols);
     }
-    contentLay_->addWidget(gridHost);
+    if (cols == 2 && (filtered.size() % 2 == 1)) {
+        grid->addWidget(makeToolGridSpacer(gridHost), static_cast<int>(filtered.size()) / 2, 1);
+    }
+    vl->addWidget(gridHost);
+    contentLay_->addWidget(secWrap);
 }
 
 void ToolLibraryPage::openExtensionInstaller(int initialTab) {
@@ -1716,11 +1283,7 @@ void ToolLibraryPage::openMcpServerToolsDialog(const McpServerConfig& srv) {
     const auto allTools = McpClientManager::loadCachedTools(storage_, srv.id);
 
     auto* topRow = new QHBoxLayout();
-    auto* hdrLbl = new QLabel(QString("%1 · 共 %2 个按需工具（调用名格式：mcp__%3__<tool>）")
-                                  .arg(srv.name)
-                                  .arg(allTools.size())
-                                  .arg(McpClientManager::sanitizeIdentifier(srv.name)),
-                              &dlg);
+    auto* hdrLbl = new QLabel(QString("%1 · %2 个工具").arg(srv.name).arg(allTools.size()), &dlg);
     hdrLbl->setStyleSheet(QString("font-size:13.5px; font-weight:700; color:%1;").arg(th.inkPrimary.name()));
     auto* filterEd = new QLineEdit(&dlg);
     filterEd->setPlaceholderText("按工具名或描述筛选…");
@@ -1909,7 +1472,46 @@ void ToolLibraryPage::openToolDetailDialog(const ManagedToolItem& item) {
         vl->addWidget(tagsL);
     }
 
-    auto* scTitle = new QLabel("暴露给智能体的 JSON Schema 定义：", &dlg);
+    auto* ctrlBar = new QHBoxLayout();
+    ctrlBar->setSpacing(10);
+
+    auto* enChk = new QCheckBox("启用此工具", &dlg);
+    enChk->setChecked(item.enabled);
+    auto* modeCombo = new QComboBox(&dlg);
+    modeCombo->addItem("按需加载", false);
+    modeCombo->addItem("常驻启用", true);
+    modeCombo->setCurrentIndex(item.alwaysLoaded ? 1 : 0);
+
+    auto* permCombo = new QComboBox(&dlg);
+    permCombo->addItem("跟随全局策略", "inherit");
+    permCombo->addItem("强制自动放行", "auto");
+    permCombo->addItem("每次执行前审批", "ask");
+    permCombo->addItem("禁止智能体调用", "deny");
+    for (int pi = 0; pi < permCombo->count(); ++pi) {
+        if (permCombo->itemData(pi).toString() == item.approvalOverride) { permCombo->setCurrentIndex(pi); break; }
+    }
+
+    auto persistToolPolicy = [this, item, enChk, modeCombo, permCombo]() {
+        auto policies = ToolLibrary::loadBuiltInPolicies(storage_);
+        auto pol = policies.value(item.name);
+        pol.enabled = enChk->isChecked();
+        pol.alwaysLoaded = modeCombo->currentData().toBool();
+        pol.approvalOverride = permCombo->currentData().toString();
+        ToolLibrary::setBuiltInPolicy(storage_, item.name, pol);
+        refreshLibrary();
+        emit libraryPolicyChanged();
+    };
+    connect(enChk, &QCheckBox::toggled, &dlg, persistToolPolicy);
+    connect(modeCombo, &QComboBox::currentIndexChanged, &dlg, persistToolPolicy);
+    connect(permCombo, &QComboBox::currentIndexChanged, &dlg, persistToolPolicy);
+
+    ctrlBar->addWidget(enChk);
+    ctrlBar->addWidget(modeCombo);
+    ctrlBar->addWidget(permCombo);
+    ctrlBar->addStretch(1);
+    vl->addLayout(ctrlBar);
+
+    auto* scTitle = new QLabel("参数定义", &dlg);
     scTitle->setStyleSheet(QString("font-size:12px; font-weight:600; color:%1; background:transparent;").arg(th.inkPrimary.name()));
     vl->addWidget(scTitle);
 
@@ -1954,9 +1556,9 @@ void ToolLibraryPage::openWebSearchSettingsDialog() {
     if (!storage_) return;
     const auto& th = theme_;
     QDialog dlg(this);
-    dlg.setWindowTitle("联网搜索后端与代理配置");
+    dlg.setWindowTitle("联网与代理设置");
     dlg.setModal(true);
-    dlg.resize(520, 420);
+    dlg.resize(460, 390);
     dlg.setStyleSheet(QString(
         "QDialog { background:%1; color:%2; }"
         "QLabel { color:%2; background:transparent; }"
@@ -1969,17 +1571,9 @@ void ToolLibraryPage::openWebSearchSettingsDialog() {
     vl->setContentsMargins(20, 18, 20, 16);
     vl->setSpacing(10);
 
-    auto* h = new QLabel("配置高可靠联网搜索后端与外部网络代理", &dlg);
-    h->setStyleSheet(QString("font-size:15px; font-weight:700; color:%1;").arg(th.inkPrimary.name()));
-    auto* sub = new QLabel("填入任一搜索源 API Key 后，`web_search` 将优先使用正式 API 彻底避开反爬验证码；所有密钥使用 Windows DPAPI 加密落库，本地 127.0.0.1 与局域网流量自动直连不走代理。", &dlg);
-    sub->setWordWrap(true);
-    sub->setStyleSheet(QString("font-size:11.5px; color:%1;").arg(th.inkSecondary.name()));
-    vl->addWidget(h);
-    vl->addWidget(sub);
-
     auto addRow = [&](const QString& lbl, const QString& val, const QString& ph, bool secret) {
         auto* l = new QLabel(lbl, &dlg);
-        l->setStyleSheet(QString("font-size:11.5px; font-weight:600; color:%1;").arg(th.inkSecondary.name()));
+        l->setStyleSheet(QString("font-size:12px; font-weight:500; color:%1;").arg(th.inkSecondary.name()));
         auto* ed = new QLineEdit(val, &dlg);
         ed->setPlaceholderText(ph);
         if (secret) ed->setEchoMode(QLineEdit::PasswordEchoOnEdit);
@@ -1988,16 +1582,16 @@ void ToolLibraryPage::openWebSearchSettingsDialog() {
         return ed;
     };
 
-    auto* tavilyEd = addRow("Tavily API Key（推荐 · AI 优化摘要与直出答案）",
+    auto* tavilyEd = addRow("Tavily API Key",
                             storage_->getSecretSetting("web_search_tavily_key", ""), "tvly-...", true);
-    auto* serperEd = addRow("Serper API Key（Google 搜索结果）",
-                            storage_->getSecretSetting("web_search_serper_key", ""), "serper key...", true);
-    auto* braveEd  = addRow("Brave Search API Key",
-                            storage_->getSecretSetting("web_search_brave_key", ""), "BSA...", true);
-    auto* searxEd  = addRow("自建 SearXNG URL（可选）",
+    auto* serperEd = addRow("Serper API Key",
+                            storage_->getSecretSetting("web_search_serper_key", ""), "可选", true);
+    auto* braveEd  = addRow("Brave API Key",
+                            storage_->getSecretSetting("web_search_brave_key", ""), "可选", true);
+    auto* searxEd  = addRow("SearXNG 地址",
                             storage_->getSetting("web_search_searxng_url", ""), "https://searx.example.com", false);
-    auto* proxyEd  = addRow("外部网页访问代理（留空或填 system 自动跟随 Windows 系统代理；填 direct 禁用代理）",
-                            storage_->getSetting("web_proxy_url", ""), "system | direct | http://127.0.0.1:7890 | socks5://127.0.0.1:10808", false);
+    auto* proxyEd  = addRow("网络代理",
+                            storage_->getSetting("web_proxy_url", ""), "留空自动跟随系统，或填 http://127.0.0.1:7890", false);
 
     vl->addStretch(1);
 
@@ -2012,7 +1606,7 @@ void ToolLibraryPage::openWebSearchSettingsDialog() {
     ).arg(th.inkSecondary.name(), th.border.name(), th.surfaceHover.name()));
     connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
 
-    auto* saveBtn = new QPushButton("加密保存", &dlg);
+    auto* saveBtn = new QPushButton("保存", &dlg);
     saveBtn->setFixedHeight(32);
     saveBtn->setCursor(Qt::PointingHandCursor);
     saveBtn->setStyleSheet(QString(
@@ -2078,17 +1672,26 @@ void ToolLibraryPage::showImportExportMenu(QWidget* anchor) {
         f.close();
         QMessageBox::information(this, "导出成功", QString("已导出至：\n%1").arg(fp));
     });
+    if (ToolLibrary::summarize(storage_, workspaceRoot_, dataDir_).alwaysLoadedExecutable > 0) {
+        m.addSeparator();
+        QAction* rst = m.addAction(renderVectorIcon(IconId::Repeat, theme_.inkSecondary, 14), "全部恢复按需加载");
+        connect(rst, &QAction::triggered, this, [this]() {
+            ToolLibrary::setAllOnDemand(storage_);
+            refreshLibrary();
+            emit libraryPolicyChanged();
+        });
+    }
     m.execAlignedBelow(anchor, true, 4);
 }
 
 void ToolLibraryPage::showGlobalPolicyMenu(QWidget* anchor) {
     CleanMenu m(theme_, this);
-    m.setMinCardWidth(232);
-    m.addSectionTitle("工具库全局默认审批策略");
+    m.setMinCardWidth(220);
+    m.addSectionTitle("默认权限");
     const std::vector<std::tuple<QString, QString, QString>> opts = {
-        {"auto",     "自动放行", "区内读写自动执行，高危需确认"},
-        {"ask",      "严格审批", "所有写入与命令均执行前确认"},
-        {"readonly", "只读探索", "仅允许只读与查询类工具"}
+        {"auto",     "自动放行", "普通读写自动执行，高危需确认"},
+        {"ask",      "严格审批", "写入与命令执行前均确认"},
+        {"readonly", "仅只读",   "仅允许只读与查询类工具"}
     };
     for (const auto& [code, lbl, hint] : opts) {
         QAction* a = m.addAction(renderVectorIcon(IconId::Shield, theme_.inkSecondary, 14), lbl);

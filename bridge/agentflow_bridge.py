@@ -64,6 +64,36 @@ def _enc_seg(value: str, default: str = "active") -> str:
     return urllib.parse.quote(s, safe="")
 
 
+def _token_file_path(port: int) -> str:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA", "").strip()
+        if not base:
+            base = os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        return os.path.join(base, "AgentFlowHarness", f"bridge_token_{port}")
+    return os.path.join(os.path.expanduser("~"), ".agentflow", f"bridge_token_{port}")
+
+
+_TOKEN_CACHE: dict[int, str] = {}
+
+
+def _load_bridge_token(port: int, force_reload: bool = False) -> str:
+    env_tok = os.environ.get("AGENTFLOW_BRIDGE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    if not force_reload and port in _TOKEN_CACHE and _TOKEN_CACHE[port]:
+        return _TOKEN_CACHE[port]
+    path = _token_file_path(port)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            tok = f.read().strip()
+            if tok:
+                _TOKEN_CACHE[port] = tok
+                return tok
+    except Exception:
+        pass
+    return _TOKEN_CACHE.get(port, "")
+
+
 def call_bridge(
     method: str,
     path: str,
@@ -73,25 +103,37 @@ def call_bridge(
 ) -> dict[str, Any]:
     url = f"http://127.0.0.1:{port}{path}"
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json; charset=utf-8"} if data is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
-    try:
-        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw) if raw.strip() else {"ok": True}
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
+
+    for attempt in range(2):
+        tok = _load_bridge_token(port, force_reload=(attempt > 0))
+        headers: dict[str, str] = {}
+        if data is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        if tok:
+            headers["X-AgentFlow-Token"] = tok
+        req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                parsed.setdefault("ok", False)
-                parsed.setdefault("httpStatus", e.code)
-                return parsed
-        except Exception:
-            pass
-        return {"ok": False, "httpStatus": e.code, "error": f"HTTP {e.code}: {raw}"}
-    except Exception as e:
-        return {"ok": False, "error": f"无法连接 AgentFlowHarness 本地桥接 ({url}): {e}"}
+            with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else {"ok": True}
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0 and not os.environ.get("AGENTFLOW_BRIDGE_TOKEN", "").strip():
+                # Harness may have restarted and rotated its local session token; reload once seamlessly
+                _TOKEN_CACHE.pop(port, None)
+                continue
+            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    parsed.setdefault("ok", False)
+                    parsed.setdefault("httpStatus", e.code)
+                    return parsed
+            except Exception:
+                pass
+            return {"ok": False, "httpStatus": e.code, "error": f"HTTP {e.code}: {raw}"}
+        except Exception as e:
+            return {"ok": False, "error": f"无法连接 AgentFlowHarness 本地桥接 ({url}): {e}"}
+    return {"ok": False, "error": "本地桥接鉴权失败（HTTP 401），请确认 AgentFlowHarness 正在运行且 Token 文件可读。"}
 
 
 # ==================== Full-Surface MCP Tool Catalog (31 Tools) ====================
@@ -105,12 +147,13 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "agentflow_ui_control",
-        "description": "Control the live desktop UI: toggle dark/light theme, open/close the visual workflow canvas or right-side file viewer, open a specific workspace file (at line number), switch main page (chat | agent_store | tool_library), or select a canvas node.",
+        "description": "Control the live desktop UI: toggle dark/light theme, open/close the visual workflow canvas or right-side file viewer, open a specific workspace file (at line number), switch main page (chat | agent_store | tool_library | plugins), or select a canvas node.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "darkMode": {"type": "boolean", "description": "Set dark mode (true) or light mode (false)."},
-                "view": {"type": "string", "enum": ["chat", "agent_store", "tool_library"], "description": "Switch main workspace page."},
+                "view": {"type": "string", "enum": ["chat", "agent_store", "tool_library", "plugins"], "description": "Switch main workspace page."},
+                "pluginId": {"type": "string", "description": "Optional plugin ID to focus in the detail sheet when view='plugins'."},
                 "canvasOpen": {"type": "boolean", "description": "Open or close the right-side visual workflow canvas."},
                 "filesOpen": {"type": "boolean", "description": "Open or close the right-side file viewer."},
                 "openFile": {"type": "string", "description": "Workspace-relative or absolute path of a file to open in the right-side viewer."},
@@ -510,7 +553,32 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
 
-    # --- 8. Cloud Account & Zero-Secret Sync ---
+    # --- 8. First-Class Plugins & Cloud Sync ---
+    {
+        "name": "agentflow_manage_plugins",
+        "description": "Manage first-class AgentFlowHarness Plugins (Bundles of MCP servers, Skills, Workflow templates, and DPAPI-protected plugin configs): list, inspect, install_local (linked or managed), toggle, trust, configure, reload, or uninstall.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "inspect", "install_local", "toggle", "trust", "configure", "reload", "uninstall"]},
+                "id": {"type": "string", "description": "Target plugin ID (e.g. plg_moshu-novel-studio)."},
+                "path": {"type": "string", "description": "Local plugin directory path (for inspect / install_local)."},
+                "installMode": {"type": "string", "enum": ["linked", "managed"], "default": "linked"},
+                "trustTier": {"type": "string", "enum": ["untrusted", "trusted_local"], "default": "untrusted"},
+                "enabled": {"type": "boolean"},
+                "syncTools": {"type": "boolean", "default": True},
+                "approveNewFingerprint": {"type": "boolean", "default": False},
+                "configJson": {"type": "string"},
+                "secretConfigJson": {"type": "string"},
+                "runtimeScopeKey": {"type": "string"},
+                "runtimeOverrideCommand": {"type": "string"},
+                "removePluginData": {"type": "boolean", "default": False},
+            },
+            "required": ["action"],
+        },
+    },
+
+    # --- 9. Cloud Account & Zero-Secret Sync ---
     {
         "name": "agentflow_cloud_sync",
         "description": "Manage AgentFlowHarness cloud account authentication and zero-secret user data sync (personal agents/workflows, custom tools & library policies, MCP/Skill manifests, software settings/provider metadata, and cross-session memories; API keys & MCP secrets NEVER leave the local machine).",
@@ -639,6 +707,10 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any], port: int) -> dict[str, A
         act = str(args.get("action", "")).lower()
         t = 120.0 if act in ("install_github", "sync_tools", "install_json", "install_local") else 30.0
         return call_bridge("POST", "/api/mcp-servers", args, port=port, timeout=t)
+    if name == "agentflow_manage_plugins":
+        act = str(args.get("action", "")).lower()
+        t = 120.0 if act in ("install_local", "reload") else 30.0
+        return call_bridge("POST", "/api/plugins", args, port=port, timeout=t)
 
     if name == "agentflow_list_providers":
         return call_bridge("GET", "/api/providers", port=port)

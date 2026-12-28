@@ -1,5 +1,6 @@
 #include "core/ExtensionInstaller.h"
 #include "core/McpClient.h"
+#include "core/SecurityUtils.h"
 
 #include <QDir>
 #include <QFile>
@@ -69,22 +70,7 @@ QString slugifyDirName(const QString& raw, const QString& fallback = "extension"
 }
 
 bool copyDirectoryRecursive(const QString& srcDir, const QString& dstDir, int depth = 0) {
-    if (depth > 8) return false;
-    QDir src(srcDir);
-    if (!src.exists()) return false;
-    QDir().mkpath(dstDir);
-    static const QSet<QString> kSkip = {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache"};
-    for (const QFileInfo& fi : src.entryInfoList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot)) {
-        if (kSkip.contains(fi.fileName())) continue;
-        const QString target = QDir(dstDir).filePath(fi.fileName());
-        if (fi.isDir()) {
-            if (!copyDirectoryRecursive(fi.absoluteFilePath(), target, depth + 1)) return false;
-        } else {
-            if (QFile::exists(target)) QFile::remove(target);
-            if (!QFile::copy(fi.absoluteFilePath(), target)) return false;
-        }
-    }
-    return true;
+    return SecurityUtils::safeCopyDirectoryNoSymlinks(srcDir, dstDir, nullptr, qMax(1, 10 - depth));
 }
 
 McpServerConfig parseSingleMcpServerObj(const QString& fallbackName,
@@ -247,13 +233,53 @@ SkillEntry ExtensionInstaller::parseSkillEntry(const QString& skillMdPath, const
 
     QFile f(s.filePath);
     if (f.open(QIODevice::ReadOnly)) {
-        const QString head = QString::fromUtf8(f.read(3072));
-        static const QRegularExpression reName(R"RX((?:^|\n)name:\s*["']?([^\r\n"']+)["']?)RX");
-        static const QRegularExpression reDesc(R"RX((?:^|\n)description:\s*["']?([^\r\n"']+)["']?)RX");
-        const auto mn = reName.match(head);
-        if (mn.hasMatch() && !mn.captured(1).trimmed().isEmpty()) s.name = mn.captured(1).trimmed();
-        const auto md = reDesc.match(head);
-        if (md.hasMatch()) s.description = md.captured(1).trimmed();
+        const QString head = QString::fromUtf8(f.read(6144));
+        // Strictly slice YAML frontmatter (`^---\r?\n...\r?\n---`) so markdown body never corrupts name/description!
+        static const QRegularExpression reFm(R"RX(\A---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|\z))RX");
+        const auto fmMatch = reFm.match(head);
+        if (fmMatch.hasMatch()) {
+            const QStringList lines = fmMatch.captured(1).split(QRegularExpression(R"(\r?\n)"));
+            for (int i = 0; i < lines.size(); ++i) {
+                const QString rawLine = lines[i];
+                const QString trimmed = rawLine.trimmed();
+                if (trimmed.startsWith("name:")) {
+                    QString v = trimmed.mid(5).trimmed();
+                    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith('\'') && v.endsWith('\''))) {
+                        if (v.size() >= 2) v = v.mid(1, v.size() - 2);
+                    }
+                    if (!v.isEmpty()) s.name = v;
+                } else if (trimmed.startsWith("description:")) {
+                    QString v = trimmed.mid(12).trimmed();
+                    if (v == ">" || v == ">-" || v == ">+" || v == "|" || v == "|-" || v == "|+") {
+                        const bool isFolded = v.startsWith('>');
+                        QStringList blockLines;
+                        int blockIndent = -1;
+                        while (i + 1 < lines.size()) {
+                            const QString nextLine = lines[i + 1];
+                            if (nextLine.trimmed().isEmpty()) {
+                                blockLines << QString();
+                                ++i;
+                                continue;
+                            }
+                            int indent = 0;
+                            while (indent < nextLine.size() && (nextLine[indent] == ' ' || nextLine[indent] == '\t')) ++indent;
+                            if (indent == 0) break;
+                            if (blockIndent < 0) blockIndent = indent;
+                            if (indent < blockIndent) break;
+                            blockLines << nextLine.mid(qMin(indent, blockIndent)).trimmed();
+                            ++i;
+                        }
+                        while (!blockLines.isEmpty() && blockLines.last().isEmpty()) blockLines.removeLast();
+                        s.description = isFolded ? blockLines.join(' ').simplified() : blockLines.join('\n').trimmed();
+                    } else {
+                        if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith('\'') && v.endsWith('\''))) {
+                            if (v.size() >= 2) v = v.mid(1, v.size() - 2);
+                        }
+                        if (!v.isEmpty()) s.description = v;
+                    }
+                }
+            }
+        }
     }
     if (s.description.isEmpty()) s.description = QDir::toNativeSeparators(s.filePath);
 
@@ -455,6 +481,7 @@ ExtensionInspectionResult ExtensionInstaller::inspectLocalDirectory(const QStrin
         if (!pd.exists()) continue;
         for (const QFileInfo& sub : pd.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
             const QString pDir = sub.absoluteFilePath();
+            tryParseMcpFile(QDir(pDir).filePath("mcp_config.json"), pDir);
             tryParseMcpFile(QDir(pDir).filePath("mcp.json"), pDir);
             tryParseMcpFile(QDir(pDir).filePath(".mcp.json"), pDir);
             tryParsePluginManifest(QDir(pDir).filePath(".claude-plugin/plugin.json"), pDir);
@@ -815,25 +842,10 @@ bool ExtensionInstaller::uninstallSkill(const QString& dataDir,
         if (errorOut) *errorOut = "无效的 Skill 路径";
         return false;
     }
-    QString root = QDir::cleanPath(QFileInfo(QDir(dataDir).filePath("skills")).absoluteFilePath());
-    QString targetDir = QDir::cleanPath(QFileInfo(skillFilePath).absolutePath());
-#ifdef Q_OS_WIN
-    const QString rootCmp = root.toLower();
-    const QString dirCmp = targetDir.toLower();
-#else
-    const QString rootCmp = root;
-    const QString dirCmp = targetDir;
-#endif
-    const QString prefix = rootCmp.endsWith('/') ? rootCmp : (rootCmp + '/');
-    if (!dirCmp.startsWith(prefix) || dirCmp == rootCmp) {
-        if (errorOut) *errorOut = "仅允许卸载安装在本程序数据目录（data/skills/）中的 Skill；工作区或全局 Skill 请手动管理。";
-        return false;
-    }
-    if (!QDir(targetDir).removeRecursively()) {
-        if (errorOut) *errorOut = QString("删除 Skill 目录失败：%1").arg(targetDir);
-        return false;
-    }
-    return true;
+    const QString skillsRoot = QDir(dataDir).filePath("skills");
+    const QString targetDir = QFileInfo(skillFilePath).absolutePath();
+    const QString trashDir = QDir(dataDir).filePath(".trash");
+    return SecurityUtils::safeRemoveDirectoryInside(targetDir, skillsRoot, trashDir, errorOut);
 }
 
 } // namespace af

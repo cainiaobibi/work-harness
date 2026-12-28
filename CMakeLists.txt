@@ -14,6 +14,8 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Network Sql Svg)
 set(CORE_SOURCES
     src/core/Models.h
     src/core/Models.cpp
+    src/core/SecurityUtils.h
+    src/core/SecurityUtils.cpp
     src/core/PromptCompiler.h
     src/core/PromptCompiler.cpp
     src/core/Storage.h
@@ -30,6 +32,8 @@ set(CORE_SOURCES
     src/core/ToolLibrary.cpp
     src/core/McpClient.h
     src/core/McpClient.cpp
+    src/core/PluginManager.h
+    src/core/PluginManager.cpp
     src/core/ExtensionInstaller.h
     src/core/ExtensionInstaller.cpp
     src/core/CloudSync.h
@@ -72,6 +76,8 @@ set(UI_SOURCES
     src/ui/AgentStorePage.cpp
     src/ui/ToolLibraryPage.h
     src/ui/ToolLibraryPage.cpp
+    src/ui/PluginsPage.h
+    src/ui/PluginsPage.cpp
     src/ui/FileViewerPane.h
     src/ui/FileViewerPane.cpp
     src/ui/WorkbenchPane.h
@@ -110,7 +116,7 @@ target_link_libraries(AgentFlowHarness PRIVATE
 )
 
 if (WIN32)
-    target_link_libraries(AgentFlowHarness PRIVATE psapi crypt32)
+    target_link_libraries(AgentFlowHarness PRIVATE psapi crypt32 advapi32)
 endif()
 
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

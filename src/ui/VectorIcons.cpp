@@ -528,6 +528,14 @@ void paintVectorIcon(QPainter* p, IconId id, const QRectF& rect, const QColor& c
             p->drawLine(QPointF(12.0, 16.8), QPointF(12.0, 20.8));
             break;
         }
+        case IconId::Blocks: {
+            // Crisp Lucide-style Apps/Plugins 4-block emblem (3 aligned + 1 detached top-right block)
+            p->drawRoundedRect(QRectF(3.8, 4.2, 6.8, 6.8), 1.6, 1.6);
+            p->drawRoundedRect(QRectF(3.8, 13.0, 6.8, 6.8), 1.6, 1.6);
+            p->drawRoundedRect(QRectF(12.6, 13.0, 6.8, 6.8), 1.6, 1.6);
+            p->drawRoundedRect(QRectF(13.6, 3.2, 6.8, 6.8), 1.6, 1.6);
+            break;
+        }
         case IconId::SlashSquare: {
             p->drawRoundedRect(QRectF(4.0, 4.0, 16.0, 16.0), 3.0, 3.0);
             p->drawLine(QPointF(14.5, 7.5), QPointF(9.5, 16.5));

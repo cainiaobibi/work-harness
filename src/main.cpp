@@ -1,4 +1,5 @@
 #include "core/DefaultAgentEngine.h"
+#include "core/SecurityUtils.h"
 #include "ui/Dialogs.h"
 #include "ui/MainWindow.h"
 #include "ui/VectorIcons.h"
@@ -43,6 +44,7 @@ int main(int argc, char* argv[]) {
     }
 
     const QString dataDir = QDir(QCoreApplication::applicationDirPath()).filePath("data");
+    af::SecurityUtils::sweepTrashDirectory(QDir(dataDir).filePath(".trash"));
     af::MainWindow win(dataDir);
 
     if (args.contains("--dark")) {

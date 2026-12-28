@@ -52,6 +52,8 @@ struct ToolSafetyAssessment {
 struct ToolExecResult {
     bool ok = false;
     QString output;
+    QString rawText;                       // Un-truncated data-plane output (capped at 4 MB, redacted before JSON parse)
+    QJsonValue structuredJson = QJsonValue(QJsonValue::Undefined); // Parsed JSON object/array from rawText BEFORE 24KB LLM truncation
     QString error;
     int durationMs = 0;
     QStringList imageDataUrls;             // Populated by view_image / browser_inspect / computer_use
@@ -81,7 +83,8 @@ public:
                                              const QString& workspaceRoot,
                                              const QString& approvalPolicy,
                                              const QString& executionEnv = "sandbox",
-                                             const QStringList& extraReadOnlyRoots = {});
+                                             const QStringList& extraReadOnlyRoots = {},
+                                             const QStringList& writeProtectedRoots = {});
     static ToolSafetyAssessment assessCustomToolSafety(const CustomToolRecord& rec,
                                                        const ToolCallRequest& call,
                                                        const QString& approvalPolicy,
@@ -90,7 +93,8 @@ public:
                                                     const QString& approvalOverride,
                                                     const ToolCallRequest& call,
                                                     const QString& approvalPolicy,
-                                                    const QString& executionEnv = "sandbox");
+                                                    const QString& executionEnv = "sandbox",
+                                                    const QString& pluginTrustTier = "untrusted");
 
     // Concise one-line UI label for live tool trace
     static QString formatCallSummary(const ToolCallRequest& call, const QString& workspaceRoot);

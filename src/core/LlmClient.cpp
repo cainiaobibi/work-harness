@@ -436,6 +436,18 @@ AgentTurnResponse LlmClient::parseTurnResponse(const QString& providerType, cons
     return res;
 }
 
+void LlmClient::abortByTag(quint64 cancelTag) {
+    if (cancelTag == 0) return;
+    const auto list = taggedReplies_.values(cancelTag);
+    taggedReplies_.remove(cancelTag);
+    for (const QPointer<QNetworkReply>& r : list) {
+        if (r && r->isRunning()) {
+            r->setProperty("af_cancelled", true);
+            r->abort();
+        }
+    }
+}
+
 void LlmClient::sendAgentTurn(
     const ProviderConfig& provider,
     const std::vector<AgentChatMessage>& messages,
@@ -445,7 +457,8 @@ void LlmClient::sendAgentTurn(
     int maxTokens,
     int timeoutMs,
     std::function<void(AgentTurnResponse)> callback,
-    std::function<void(const LlmStreamDelta&)> onProgress
+    std::function<void(const LlmStreamDelta&)> onProgress,
+    quint64 cancelTag
 ) {
     const QString ptype = provider.providerType.trimmed().toLower();
     QString baseUrl = provider.baseUrl.trimmed();
@@ -520,6 +533,12 @@ void LlmClient::sendAgentTurn(
     auto sse = std::make_shared<SseState>();
 
     QNetworkReply* reply = nam_->post(req, bodyBytes);
+    if (cancelTag != 0) {
+        taggedReplies_.insert(cancelTag, QPointer<QNetworkReply>(reply));
+        connect(reply, &QObject::destroyed, this, [this, cancelTag, reply]() {
+            taggedReplies_.remove(cancelTag, QPointer<QNetworkReply>(reply));
+        });
+    }
     auto* timeoutTimer = new QTimer(reply); // strictly owned by reply
     timeoutTimer->setSingleShot(true);
     QPointer<QNetworkReply> safeReply(reply);

@@ -2,6 +2,7 @@
 
 #include "core/Models.h"
 #include <QSqlDatabase>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -19,11 +20,15 @@ public:
     bool init();
     QString lastError() const { return lastError_; }
 
+    // Nesting-safe BEGIN IMMEDIATE ... COMMIT / ROLLBACK transaction wrapper
+    bool runInTransaction(const std::function<bool()>& fn);
+
     // Workflows
     std::vector<WorkflowRecord> listWorkflows() const;
     std::optional<WorkflowRecord> getWorkflow(const QString& id) const;
-    WorkflowRecord saveWorkflow(WorkflowRecord rec);
+    WorkflowRecord saveWorkflow(WorkflowRecord rec, WorkflowSaveOrigin origin = WorkflowSaveOrigin::UserEdit);
     bool deleteWorkflow(const QString& id);
+    bool detachWorkflowsFromPlugin(const QString& pluginId, bool deleteUnmodifiedUnused = true);
 
     // Custom Reusable Agent Blueprints
     std::vector<BlueprintSpec> listBlueprints() const;
@@ -89,12 +94,53 @@ public:
     CustomToolRecord saveCustomTool(CustomToolRecord rec);
     bool deleteCustomTool(const QString& id);
 
+    // First-Class Plugins Registry (strictly ON CONFLICT DO UPDATE to preserve CASCADE children)
+    std::vector<PluginRecord> listPlugins() const;
+    std::optional<PluginRecord> getPlugin(const QString& id) const;
+    std::optional<PluginRecord> getPluginBySlug(const QString& slug) const;
+    PluginRecord savePlugin(PluginRecord rec);
+    bool setPluginEnabled(const QString& id, bool enabled);
+    bool setPluginTrust(const QString& id, const QString& trustTier, const QString& approvedFingerprint);
+    bool updatePluginConfig(const QString& id, const QString& configJson, const QString& secretConfigJson);
+    bool deletePlugin(const QString& id);
+
+    // Normalized MCP Servers & Cached Tools (replaces legacy app_settings JSON blobs)
+    std::vector<McpServerConfig> listMcpServers(const QString& pluginIdFilter = {}) const;
+    std::optional<McpServerConfig> getMcpServer(const QString& id) const;
+    McpServerConfig saveMcpServer(McpServerConfig cfg);
+    bool deleteMcpServer(const QString& id);
+
+    std::vector<McpCachedTool> listMcpCachedTools(const QString& serverId = {}) const;
+    void saveMcpCachedToolsForServer(const QString& serverId, const std::vector<McpCachedTool>& tools);
+    bool setMcpToolSafetyOverride(const QString& serverId, const QString& toolName, const QString& overrideLevel);
+    void deleteMcpCachedToolsForServer(const QString& serverId);
+
+    // Per-Skill Policy Overrides
+    std::vector<SkillPolicyRecord> listSkillPolicies() const;
+    std::optional<SkillPolicyRecord> getSkillPolicy(const QString& skillKey) const;
+    void saveSkillPolicy(const SkillPolicyRecord& rec);
+
+    // Machine-Local Runtime Path Overrides (NEVER uploaded to CloudSync)
+    std::vector<LocalRuntimeOverride> listLocalRuntimeOverrides() const;
+    std::optional<LocalRuntimeOverride> getLocalRuntimeOverride(const QString& scopeKey) const;
+    void saveLocalRuntimeOverride(const LocalRuntimeOverride& rec);
+    bool deleteLocalRuntimeOverride(const QString& scopeKey);
+
+    // CloudSync v3 Deletion Tombstones (TTL 90 days)
+    std::vector<SyncTombstone> listSyncTombstones() const;
+    void upsertSyncTombstone(const QString& entityKind, const QString& entityKey, int deletedRev = 0, const QString& deletedAt = {});
+    void clearSyncTombstone(const QString& entityKind, const QString& entityKey);
+    void pruneExpiredTombstones(int maxAgeDays = 90);
+
 private:
     QSqlDatabase db() const;
+    bool ensureColumnExists(QSqlDatabase& database, const QString& table, const QString& column, const QString& alterSql);
+    void migrateLegacyMcpSettingsIfNeeded();
 
     QString dbFilePath_;
     QString connectionName_;
     QString lastError_;
+    int txDepth_ = 0;
 };
 
 } // namespace af

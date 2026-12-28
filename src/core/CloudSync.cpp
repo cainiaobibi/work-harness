@@ -240,15 +240,28 @@ void CloudSyncClient::clearAuthSession() {
 bool CloudSyncClient::containsForbiddenSecretKeys(const QJsonValue& val, QString* offendingKeyOut) {
     static const QSet<QString> kForbidden = {
         "apikey", "api_key", "envjson", "env_json", "headersjson", "headers_json",
+        "secretconfigjson", "secret_config_json", "trusttier", "trust_tier",
+        "approvedfingerprint", "approved_fingerprint",
         "web_search_tavily_key", "web_search_serper_key", "web_search_brave_key",
         "cloud_access_token", "cloud_refresh_token", "password", "password_hash",
-        "authorization", "x-api-key"
+        "authorization", "x-api-key", "x_api_key", "proxy-authorization", "credentials", "credential", "cookie"
+    };
+    static const QSet<QString> kSafeKeyWhitelist = {
+        "maxtokens", "max_tokens", "contextwindowtokens", "context_window_tokens",
+        "tokensin", "tokens_in", "tokensout", "tokens_out", "zerosecretpolicy",
+        "pluginworkflowkey", "plugin_workflow_key", "pluginserverkey", "plugin_server_key",
+        "serverkey", "server_key", "skillkey", "skill_key", "scopekey", "scope_key",
+        "entitykey", "entity_key", "key"
     };
     if (val.isObject()) {
         const QJsonObject o = val.toObject();
         for (auto it = o.begin(); it != o.end(); ++it) {
             const QString kl = it.key().trimmed().toLower();
-            if (kForbidden.contains(kl) || kl.endsWith("_api_key") || kl.endsWith("_secret")) {
+            if (kForbidden.contains(kl) || kl.endsWith("_api_key") || kl.endsWith("_secret") ||
+                kl.endsWith("_token") || kl.endsWith("_password") || kl.contains("private_key") ||
+                (!kSafeKeyWhitelist.contains(kl) &&
+                 (kl.contains("secret") || kl.contains("password") || kl.contains("passwd") ||
+                  kl.contains("bearer") || kl.contains("passphrase") || kl.contains("apikey")))) {
                 if (offendingKeyOut) *offendingKeyOut = it.key();
                 return true;
             }
@@ -260,7 +273,7 @@ bool CloudSyncClient::containsForbiddenSecretKeys(const QJsonValue& val, QString
         }
     } else if (val.isString()) {
         const QString s = val.toString();
-        if (s.startsWith("dpapi:")) {
+        if (s.contains("dpapi:")) {
             if (offendingKeyOut) *offendingKeyOut = "dpapi:<blob>";
             return true;
         }
@@ -270,12 +283,53 @@ bool CloudSyncClient::containsForbiddenSecretKeys(const QJsonValue& val, QString
 
 QJsonObject CloudSyncClient::exportSanitizedSnapshot(Storage* storage, const QString& dataDir) {
     QJsonObject root;
-    root.insert("schema", "agentflow_cloud_snapshot_v1");
+    root.insert("schema", "agentflow_cloud_snapshot_v3");
     root.insert("exportedAt", utcNowIso());
     root.insert("zeroSecretPolicy", true);
     if (!storage) return root;
 
-    // 1. Personal Agents / Workflows
+    // 0. Plugins Registry (STRICT ZERO-SECRET + LOCAL-TRUST-ONLY: NO secretConfigJson, NO trustTier, NO approvedFingerprint!)
+    QJsonArray plgArr;
+    for (const auto& p : storage->listPlugins()) {
+        // Sanitize non-secret configJson defensively against accidental secret keys
+        QJsonObject safeCfg;
+        const QJsonObject rawCfg = QJsonDocument::fromJson(p.configJson.toUtf8()).object();
+        for (auto it = rawCfg.begin(); it != rawCfg.end(); ++it) {
+            QString off;
+            if (!containsForbiddenSecretKeys(QJsonObject{{it.key(), it.value()}}, &off)) {
+                safeCfg.insert(it.key(), it.value());
+            }
+        }
+        plgArr.append(QJsonObject{
+            {"id", p.id},
+            {"slug", p.slug},
+            {"name", p.name},
+            {"version", p.version},
+            {"description", p.description},
+            {"author", p.author},
+            {"category", p.category},
+            {"installMode", p.installMode},
+            {"sourceUrl", p.sourceUrl},
+            {"config", safeCfg},
+            {"enabled", p.enabled},
+            {"updatedAt", p.updatedAt}
+        });
+    }
+    root.insert("plugins", plgArr);
+
+    // 0b. Deletion Tombstones (prevents deleted plugins/workflows from resurrecting on smart sync)
+    QJsonArray tombArr;
+    for (const auto& tb : storage->listSyncTombstones()) {
+        tombArr.append(QJsonObject{
+            {"entityKind", tb.entityKind},
+            {"entityKey", tb.entityKey},
+            {"deletedRev", tb.deletedRev},
+            {"deletedAt", tb.deletedAt}
+        });
+    }
+    root.insert("tombstones", tombArr);
+
+    // 1. Personal Agents / Workflows (preserves plugin provenance & userModified flag!)
     QJsonArray wfArr;
     for (const auto& wf : storage->listWorkflows()) {
         wfArr.append(QJsonObject{
@@ -283,6 +337,9 @@ QJsonObject CloudSyncClient::exportSanitizedSnapshot(Storage* storage, const QSt
             {"name", wf.name},
             {"description", wf.description},
             {"graph", wf.graph.toJson()},
+            {"sourcePluginId", wf.sourcePluginId},
+            {"pluginWorkflowKey", wf.pluginWorkflowKey},
+            {"userModified", wf.userModified},
             {"createdAt", wf.createdAt},
             {"updatedAt", wf.updatedAt}
         });
@@ -332,9 +389,10 @@ QJsonObject CloudSyncClient::exportSanitizedSnapshot(Storage* storage, const QSt
     }
     root.insert("customTools", ctArr);
 
-    // 4. External MCP Server Connectors (envJson & headersJson STRICTLY OMITTED!)
+    // 4. Standalone External MCP Server Connectors ONLY (plugin-owned MCPs are owned strictly by plugins[]!)
     QJsonArray mcpArr;
     for (const auto& m : McpClientManager::loadServers(storage)) {
+        if (!m.pluginId.trimmed().isEmpty()) continue; // Never leak plugin-owned MCPs into flat mcpServers[]!
         mcpArr.append(QJsonObject{
             {"id", m.id},
             {"name", m.name},
@@ -429,8 +487,74 @@ CloudApplySummary CloudSyncClient::applyCloudSnapshot(Storage* storage,
                                                       const QJsonObject& payload) {
     CloudApplySummary sum;
     if (!storage || payload.isEmpty()) return sum;
+    const bool isV3 = payload.contains("plugins") || payload.value("schema").toString().contains("v3");
 
-    // 1. Merge Personal Workflows (LWW by updatedAt)
+    // 0. Merge Deletion Tombstones (v3+)
+    QHash<QString, SyncTombstone> tombstoneMap;
+    for (const auto& tb : storage->listSyncTombstones()) {
+        tombstoneMap.insert(tb.entityKind + "::" + tb.entityKey, tb);
+    }
+    if (isV3 && payload.value("tombstones").isArray()) {
+        for (const auto& v : payload.value("tombstones").toArray()) {
+            if (!v.isObject()) continue;
+            const QJsonObject o = v.toObject();
+            const QString kind = o.value("entityKind").toString().trimmed();
+            const QString key = o.value("entityKey").toString().trimmed();
+            const int rev = o.value("deletedRev").toInt(0);
+            const QString delAt = o.value("deletedAt").toString();
+            if (kind.isEmpty() || key.isEmpty()) continue;
+            storage->upsertSyncTombstone(kind, key, rev, delAt);
+            tombstoneMap.insert(kind + "::" + key, SyncTombstone{kind, key, rev, delAt});
+        }
+    }
+
+    // 0b. Merge Plugins Registry (v3+: local-only trust_tier ALWAYS resets to "untrusted" on new cloud_stub!)
+    if (isV3 && payload.value("plugins").isArray()) {
+        for (const auto& v : payload.value("plugins").toArray()) {
+            if (!v.isObject()) continue;
+            const QJsonObject o = v.toObject();
+            const QString slug = o.value("slug").toString().trimmed().toLower();
+            if (slug.isEmpty()) continue;
+            if (tombstoneMap.contains("plugin::" + slug)) {
+                const auto& tb = tombstoneMap.value("plugin::" + slug);
+                if (!tb.deletedAt.isEmpty() && tb.deletedAt >= o.value("updatedAt").toString()) {
+                    continue;
+                }
+            }
+            const auto existing = storage->getPluginBySlug(slug);
+            const QString cfgStr = o.value("config").isObject()
+                                       ? QString::fromUtf8(QJsonDocument(o.value("config").toObject()).toJson(QJsonDocument::Compact))
+                                       : QString("{}");
+            if (existing.has_value()) {
+                PluginRecord up = *existing;
+                // Preserve local installDir, installMode, trustTier, approvedFingerprint, and DPAPI secretConfigJson!
+                up.enabled = o.value("enabled").toBool(up.enabled);
+                if (!cfgStr.isEmpty() && cfgStr != "{}") up.configJson = cfgStr;
+                if (!existing->secretConfigJson.trimmed().isEmpty()) ++sum.localSecretsPreserved;
+                storage->savePlugin(up);
+            } else {
+                // Not installed on this machine yet -> create clean cloud_stub (untrusted, no broken ghost MCP!)
+                PluginRecord stub;
+                stub.id = o.value("id").toString(QString("plg_%1").arg(slug));
+                stub.slug = slug;
+                stub.name = o.value("name").toString(slug);
+                stub.version = o.value("version").toString("1.0.0");
+                stub.description = o.value("description").toString();
+                stub.author = o.value("author").toString();
+                stub.category = o.value("category").toString("general");
+                stub.installMode = "cloud_stub";
+                stub.trustTier = "untrusted"; // STRICTLY never inherit trust from cloud!
+                stub.approvedFingerprint.clear();
+                stub.sourceUrl = o.value("sourceUrl").toString();
+                stub.configJson = cfgStr;
+                stub.enabled = o.value("enabled").toBool(true);
+                storage->savePlugin(stub);
+            }
+            ++sum.pluginsMerged;
+        }
+    }
+
+    // 1. Merge Personal Workflows (protect user_modified=1 against unmodified template overwrite!)
     {
         QHash<QString, WorkflowRecord> localMap;
         for (const auto& w : storage->listWorkflows()) localMap.insert(w.id, w);
@@ -440,19 +564,29 @@ CloudApplySummary CloudSyncClient::applyCloudSnapshot(Storage* storage,
             const QString id = o.value("id").toString().trimmed();
             const QString name = o.value("name").toString().trimmed();
             if (id.isEmpty() || name.isEmpty()) continue;
+            if (tombstoneMap.contains("workflow::" + id)) {
+                const auto& tb = tombstoneMap.value("workflow::" + id);
+                if (!tb.deletedAt.isEmpty() && tb.deletedAt >= o.value("updatedAt").toString()) continue;
+            }
             const QString cloudUpd = o.value("updatedAt").toString();
-            if (localMap.contains(id) && !localMap.value(id).updatedAt.isEmpty() &&
-                !cloudUpd.isEmpty() && localMap.value(id).updatedAt > cloudUpd) {
-                continue; // Local edit is newer
+            const bool cloudUserMod = o.value("userModified").toBool(true);
+            if (localMap.contains(id)) {
+                const auto& loc = localMap.value(id);
+                // NEVER overwrite a user-modified workflow with an unmodified plugin template update!
+                if (loc.userModified && !cloudUserMod) continue;
+                if (!loc.updatedAt.isEmpty() && !cloudUpd.isEmpty() && loc.updatedAt > cloudUpd) continue;
             }
             WorkflowRecord rec;
             rec.id = id;
             rec.name = name;
             rec.description = o.value("description").toString();
             rec.graph = WorkflowGraph::fromJson(o.value("graph").toObject());
+            rec.sourcePluginId = o.value("sourcePluginId").toString();
+            rec.pluginWorkflowKey = o.value("pluginWorkflowKey").toString();
+            rec.userModified = cloudUserMod;
             rec.createdAt = o.value("createdAt").toString();
             rec.updatedAt = cloudUpd;
-            storage->saveWorkflow(rec);
+            storage->saveWorkflow(rec, WorkflowSaveOrigin::CloudSync);
             ++sum.workflowsMerged;
         }
     }

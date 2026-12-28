@@ -686,8 +686,11 @@ void AiCopilotPane::finishLiveRun(const QString& status, const QString& finalDel
                          ? QString("%1 · %2").arg(liveRunWorkflow_, stTxt)
                          : QString("%1 · %2 次工具 · %3").arg(liveRunWorkflow_).arg(steps.size()).arg(stTxt);
     } else {
+        const QString modeLabel = (liveRunMode_ == "dry_run")
+                                      ? QString("空跑")
+                                      : ((liveRunMode_ == "local" || liveRunMode_ == "live") ? QString("本机") : QString("沙盒"));
         e.metaLine = QString("%1 · %2 · %3 步 · %4")
-                         .arg(liveRunWorkflow_, liveRunMode_ == "live" ? "实机" : "沙盒")
+                         .arg(liveRunWorkflow_, modeLabel)
                          .arg(steps.size())
                          .arg(stTxt);
     }
@@ -1388,11 +1391,13 @@ void AiCopilotPane::rebuildMessages() {
             }
         }
 
-        // Inline Human Gate / Ask-User Interactive Card / Supervisor Intervention Card right inside the Codex Thread!
+        // Inline Human Gate / Tool Approval / Ask-User / Supervisor Card right inside the Codex Thread!
         if (liveHumanGate_.has_value()) {
             const auto& hg = *liveHumanGate_;
             const bool isAskUser = (hg.kind == "ask_user");
             const bool isSupervisor = (hg.kind == "supervisor");
+            const bool isToolApproval = (hg.kind == "tool_approval");
+            const bool isAuthCard = isToolAgent || isToolApproval;
 
             auto* sep = new QFrame(liveCard);
             sep->setFixedHeight(1);
@@ -1403,7 +1408,7 @@ void AiCopilotPane::rebuildMessages() {
                                             ? QString("等待你的操作 / 回复：")
                                             : (isSupervisor ? QString("旁侧监工介入：") : QString());
             auto* hTitle = new QLabel(
-                isToolAgent
+                isAuthCard
                     ? (badgePrefix + (hg.prompt.isEmpty() ? QString("请求授权：%1").arg(hg.nodeLabel) : hg.prompt))
                     : QString("人工把关：%1").arg(hg.prompt.isEmpty() ? hg.nodeLabel : hg.prompt),
                 liveCard);
@@ -1428,7 +1433,7 @@ void AiCopilotPane::rebuildMessages() {
                         "QPlainTextEdit { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:7px 10px; "
                         "font-family:'Consolas','Cascadia Mono','Microsoft YaHei UI',monospace; font-size:11.5px; }"
                     ).arg(th.surface.name(), th.inkPrimary.name(), th.border.name()));
-                    if (isToolAgent) previewEd->setReadOnly(true);
+                    if (isAuthCard) previewEd->setReadOnly(true);
                     ll->addWidget(previewEd);
                 }
             }
@@ -1507,17 +1512,17 @@ void AiCopilotPane::rebuildMessages() {
                                          ? "输入你的回复，或说明已完成设备上/外部操作（可直接点上方快捷选项）…"
                                          : (isSupervisor
                                                 ? "可选：给智能体一条新的方向或纠偏指令，点「继续执行」即可按新方向推进…"
-                                                : (isToolAgent ? "可选：拒绝时填写原因或替代指引…" : "可选：写下你的修改要求或批注…")));
+                                                : (isAuthCard ? "可选：拒绝时填写原因或替代指引…" : "可选：写下你的修改要求或批注…")));
             ll->addWidget(fbEd);
 
             auto* btnRow = new QHBoxLayout();
             btnRow->setSpacing(8);
             const QString okLabel = isAskUser
                                         ? QString("回复并继续")
-                                        : (isSupervisor ? QString("继续执行") : (isToolAgent ? QString("允许本次执行") : QString("通过并继续循环")));
+                                        : (isSupervisor ? QString("继续执行") : (isAuthCard ? QString("允许本次执行") : QString("通过并继续循环")));
             const QString rejLabel = isAskUser
                                          ? QString("结束本轮")
-                                         : (isSupervisor ? QString("停止并总结") : (isToolAgent ? QString("拒绝") : QString("打回按意见重写")));
+                                         : (isSupervisor ? QString("停止并总结") : (isAuthCard ? QString("拒绝") : QString("打回按意见重写")));
             auto* okBtn = new QPushButton(okLabel, liveCard);
             okBtn->setFixedHeight(28);
             okBtn->setCursor(Qt::PointingHandCursor);
@@ -1528,14 +1533,15 @@ void AiCopilotPane::rebuildMessages() {
             rejBtn->setCursor(Qt::PointingHandCursor);
             rejBtn->setStyleSheet(QString("QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:7px; padding:0 12px; font-size:12px; }")
                                       .arg(th.surface.name(), th.inkPrimary.name(), th.border.name()));
-            connect(okBtn, &QPushButton::clicked, this, [this, previewEd, fbEd]() {
-                HumanDecision dec{true, fbEd->toPlainText().trimmed(), previewEd ? previewEd->toPlainText() : QString()};
+            connect(okBtn, &QPushButton::clicked, this, [this, previewEd, fbEd, isAuthCard]() {
+                // CRITICAL (P0-B4): tool_approval MUST NOT pass read-only safety preview as editedText!
+                HumanDecision dec{true, fbEd->toPlainText().trimmed(), (!isAuthCard && previewEd) ? previewEd->toPlainText() : QString()};
                 liveHumanGate_.reset();
                 rebuildMessages();
                 emit humanDecisionSubmitted(dec);
             });
-            connect(rejBtn, &QPushButton::clicked, this, [this, previewEd, fbEd]() {
-                HumanDecision dec{false, fbEd->toPlainText().trimmed(), previewEd ? previewEd->toPlainText() : QString()};
+            connect(rejBtn, &QPushButton::clicked, this, [this, previewEd, fbEd, isAuthCard]() {
+                HumanDecision dec{false, fbEd->toPlainText().trimmed(), (!isAuthCard && previewEd) ? previewEd->toPlainText() : QString()};
                 liveHumanGate_.reset();
                 rebuildMessages();
                 emit humanDecisionSubmitted(dec);

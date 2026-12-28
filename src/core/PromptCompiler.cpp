@@ -35,6 +35,17 @@ QString compileBlocksToMarkdown(const NodeSpec& node) {
         lines << ""
               << "## 交付分隔符协议"
               << QString("先在前面写出极简思考单，随后另起一行输出 `%1`，在 `%1` 之后只放可直接交给下游的纯净内容。").arg(delim);
+    } else if (node.outputMode == "delimiter_json") {
+        const QString delim = node.outputDelimiter.trimmed().isEmpty() ? QString("===交付===") : node.outputDelimiter.trimmed();
+        lines << ""
+              << "## 分隔符 + 结构化 JSON 交付协议"
+              << QString("先在前面写出极简思考单，随后另起一行输出 `%1`，在 `%1` 之后只放严格合法的 JSON 对象（绝不夹带额外解释）。").arg(delim);
+        if (!node.jsonFields.empty()) {
+            for (const auto& f : node.jsonFields) {
+                if (f.name.trimmed().isEmpty()) continue;
+                lines << QString("- `%1` (%2)：%3").arg(f.name.trimmed(), f.type, f.desc.trimmed());
+            }
+        }
     } else if (node.outputMode == "json" && !node.jsonFields.empty()) {
         lines << ""
               << "## 结构化 JSON 输出协议"
@@ -101,6 +112,147 @@ QString renderTemplate(const QString& tpl, const QJsonObject& ctx) {
     }
     out += tpl.mid(lastPos);
     return out;
+}
+
+static bool evalAstValue(const QJsonValue& node,
+                         const QJsonObject& ctx,
+                         QJsonValue& outVal,
+                         bool& omitKey,
+                         QString* errorOut) {
+    omitKey = false;
+    if (node.isObject()) {
+        QJsonObject outObj;
+        const QJsonObject inObj = node.toObject();
+        for (auto it = inObj.begin(); it != inObj.end(); ++it) {
+            QJsonValue cv;
+            bool skip = false;
+            if (!evalAstValue(it.value(), ctx, cv, skip, errorOut)) return false;
+            if (!skip) outObj.insert(it.key(), cv);
+        }
+        outVal = outObj;
+        return true;
+    }
+    if (node.isArray()) {
+        QJsonArray outArr;
+        for (const auto& iv : node.toArray()) {
+            QJsonValue cv;
+            bool skip = false;
+            if (!evalAstValue(iv, ctx, cv, skip, errorOut)) return false;
+            if (!skip) outArr.append(cv);
+        }
+        outVal = outArr;
+        return true;
+    }
+    if (!node.isString()) {
+        outVal = node;
+        return true;
+    }
+
+    const QString s = node.toString();
+    // Whole-value typed macro: "{{opt:int:input.chapter_no}}" or "{{json:vars.lore_verdict.state_delta}}"
+    static const QRegularExpression reTyped(R"RX(\A\{\{\s*(opt:)?(str|int|num|bool|json):([^{}]+?)\s*\}\}\z)RX");
+    const auto mt = reTyped.match(s.trimmed());
+    if (mt.hasMatch()) {
+        const bool isOpt = !mt.captured(1).isEmpty();
+        const QString typ = mt.captured(2);
+        const QString path = mt.captured(3).trimmed();
+        const QJsonValue v = resolveJsonPath(ctx, path);
+        const bool missing = v.isUndefined() || v.isNull() || (v.isString() && v.toString().trimmed().isEmpty() && typ != "str");
+        if (missing) {
+            if (isOpt) {
+                omitKey = true;
+                return true;
+            }
+            if (typ == "str") {
+                outVal = QString();
+                return true;
+            }
+            if (errorOut) *errorOut = QString("参数绑定缺失必填值：%1 (%2)").arg(path, typ);
+            return false;
+        }
+        if (typ == "str") {
+            if (isOpt && v.isString() && v.toString().isEmpty()) { omitKey = true; return true; }
+            outVal = jsonValueToString(v);
+            return true;
+        }
+        if (typ == "json") {
+            // Directly splice already-parsed QJsonValue (NEVER re-parse raw untrusted strings -> zero JSON injection!)
+            outVal = v;
+            return true;
+        }
+        if (typ == "int") {
+            if (v.isDouble()) {
+                outVal = static_cast<qint64>(v.toDouble());
+                return true;
+            }
+            bool ok = false;
+            const qint64 iv = v.toString().trimmed().toLongLong(&ok);
+            if (!ok) {
+                if (errorOut) *errorOut = QString("参数 '%1' 无法转换为整数：%2").arg(path, v.toString().left(40));
+                return false;
+            }
+            outVal = iv;
+            return true;
+        }
+        if (typ == "num") {
+            if (v.isDouble()) { outVal = v.toDouble(); return true; }
+            bool ok = false;
+            const double dv = v.toString().trimmed().toDouble(&ok);
+            if (!ok) {
+                if (errorOut) *errorOut = QString("参数 '%1' 无法转换为数字：%2").arg(path, v.toString().left(40));
+                return false;
+            }
+            outVal = dv;
+            return true;
+        }
+        if (typ == "bool") {
+            if (v.isBool()) { outVal = v.toBool(); return true; }
+            const QString low = v.toString().trimmed().toLower();
+            if (low == "true" || low == "1" || low == "yes") { outVal = true; return true; }
+            if (low == "false" || low == "0" || low == "no") { outVal = false; return true; }
+            if (errorOut) *errorOut = QString("参数 '%1' 无法转换为布尔值：%2").arg(path, low.left(32));
+            return false;
+        }
+    }
+
+    // Embedded string interpolation -> always produces a safely JSON-serialized QJsonValue(QString)
+    outVal = renderTemplate(s, ctx);
+    return true;
+}
+
+bool evaluateJsonArgsTemplate(const QString& tplJson,
+                              const QJsonObject& ctx,
+                              QJsonObject& outArgs,
+                              QString* errorOut) {
+    outArgs = QJsonObject{};
+    const QString trimmed = tplJson.trimmed();
+    if (trimmed.isEmpty() || trimmed == "{}") return true;
+
+    QJsonParseError pe{};
+    const QJsonDocument doc = QJsonDocument::fromJson(trimmed.toUtf8(), &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (errorOut) *errorOut = QString("toolArgsTemplate 不是合法 JSON 对象：%1").arg(pe.errorString());
+        return false;
+    }
+
+    QJsonValue res;
+    bool skip = false;
+    if (!evalAstValue(doc.object(), ctx, res, skip, errorOut)) return false;
+    outArgs = res.toObject();
+    return true;
+}
+
+QJsonObject filterObjectByWhitelist(const QJsonObject& obj, const QString& whitelistFields) {
+    QJsonObject filtered;
+    const QStringList allowed = whitelistFields.split(QRegularExpression("[,，\\s]+"), Qt::SkipEmptyParts);
+    if (allowed.isEmpty()) return filtered;
+    for (const QString& rawKey : allowed) {
+        QString k = rawKey.trimmed();
+        if (k.startsWith("vars.")) k = k.mid(5);
+        else if (k.startsWith("nodes.")) k = k.mid(6);
+        if (obj.contains(k)) filtered.insert(k, obj.value(k));
+    }
+    return filtered;
 }
 
 DelimiterSplit splitByDelimiter(const QString& text, const QString& delimiter) {

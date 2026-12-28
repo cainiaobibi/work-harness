@@ -71,6 +71,7 @@ enum class IconId {
     Globe,
     Zap,
     Plug,
+    Blocks,
     SlashSquare
 };
 

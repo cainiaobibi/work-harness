@@ -6,6 +6,7 @@
 #include "ui/CleanMenu.h"
 #include "ui/VectorIcons.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QClipboard>
 #include <QDesktopServices>
@@ -21,9 +22,13 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPointer>
+#include <QRadialGradient>
 #include <QRegularExpression>
 #include <QSet>
+#include <QStackedWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <cstring>
@@ -1540,26 +1545,40 @@ void ExtensionInstallDialog::runInstallAndOptionalSync() {
 }
 
 // ==================== CloudAccountDialog ====================
+namespace {
+
+void attachPasswordToggle(QLineEdit* edit, const ThemePalette& th) {
+    if (!edit) return;
+    edit->setEchoMode(QLineEdit::Password);
+    QAction* toggleAct = edit->addAction(renderVectorIcon(IconId::EyeOff, th.inkMuted, 15), QLineEdit::TrailingPosition);
+    toggleAct->setToolTip("显示/隐藏密码");
+    QObject::connect(toggleAct, &QAction::triggered, edit, [edit, toggleAct, th]() {
+        const bool show = (edit->echoMode() == QLineEdit::Password);
+        edit->setEchoMode(show ? QLineEdit::Normal : QLineEdit::Password);
+        toggleAct->setIcon(renderVectorIcon(show ? IconId::Eye : IconId::EyeOff,
+                                            show ? th.inkPrimary : th.inkMuted, 15));
+    });
+}
+
+} // namespace
+
 CloudAccountDialog::CloudAccountDialog(const ThemePalette& th,
                                        Storage* storage,
                                        const QString& dataDir,
                                        CloudSyncClient* cloudClient,
                                        QWidget* parent)
     : QDialog(parent), theme_(th), storage_(storage), dataDir_(dataDir), cloud_(cloudClient) {
-    setWindowTitle("云端账号与多端同步");
+    setWindowTitle("账号");
     setModal(true);
-    resize(560, 560);
     applyWinDarkTitleBarIfDark(this, th.dark);
     setStyleSheet(QString(
         "QDialog { background:%1; color:%2; }"
         "QLabel { color:%2; background:transparent; }"
-        "QLineEdit { background:%3; color:%2; border:1px solid %4; border-radius:8px; padding:6px 10px; font-size:12.5px; }"
-        "QLineEdit:focus { border-color:%5; }"
-    ).arg(th.surface.name(), th.inkPrimary.name(), th.surfaceSubtle.name(), th.border.name(), th.borderHover.name()));
+    ).arg(th.surface.name(), th.inkPrimary.name()));
 
     rootLay_ = new QVBoxLayout(this);
-    rootLay_->setContentsMargins(20, 18, 20, 16);
-    rootLay_->setSpacing(12);
+    rootLay_->setContentsMargins(0, 0, 0, 0);
+    rootLay_->setSpacing(0);
     rebuildUi();
 }
 
@@ -1570,6 +1589,8 @@ void CloudAccountDialog::rebuildUi() {
         bodyHost_ = nullptr;
     }
     const bool loggedIn = cloud_ && cloud_->accountState().loggedIn;
+    setWindowTitle(loggedIn ? "账号与同步" : "登录");
+    setFixedSize(loggedIn ? QSize(600, 412) : QSize(412, 472));
     bodyHost_ = loggedIn ? buildDashboardView() : buildAuthView();
     rootLay_->addWidget(bodyHost_, 1);
 }
@@ -1577,210 +1598,316 @@ void CloudAccountDialog::rebuildUi() {
 QWidget* CloudAccountDialog::buildAuthView() {
     const auto& th = theme_;
     const auto st = cloud_ ? cloud_->accountState() : CloudAccountState{};
+    const QString serverUrl = st.serverUrl.isEmpty() ? QString::fromLatin1(CloudSyncClient::kDefaultServerUrl) : st.serverUrl;
+
     auto* host = new QWidget(this);
+    host->setStyleSheet(QString("background:%1;").arg(th.surface.name()));
     auto* vl = new QVBoxLayout(host);
-    vl->setContentsMargins(0, 0, 0, 0);
-    vl->setSpacing(12);
+    vl->setContentsMargins(36, 32, 36, 26);
+    vl->setSpacing(0);
 
-    auto* title = new QLabel("登录或注册云端账号", host);
-    title->setStyleSheet(QString("font-size:16.5px; font-weight:700; color:%1;").arg(th.inkPrimary.name()));
-    auto* sub = new QLabel("跨设备同步你的个人智能体、自定义工具与工具库策略、MCP/Skill 清单、软件偏好与跨会话项目记忆。", host);
-    sub->setWordWrap(true);
-    sub->setStyleSheet(QString("font-size:12px; color:%1;").arg(th.inkSecondary.name()));
-    vl->addWidget(title);
-    vl->addWidget(sub);
+    // Centered minimal app emblem + clean title (zero filler text)
+    auto* logoBox = new QLabel(host);
+    logoBox->setFixedSize(44, 44);
+    logoBox->setAlignment(Qt::AlignCenter);
+    logoBox->setPixmap(renderAppLogoIcon().pixmap(26, 26));
+    logoBox->setStyleSheet(QString("background:%1; border:1px solid %2; border-radius:12px;")
+                               .arg(th.dark ? QString("#1F1F24") : QString("#F6F6F8"), th.border.name()));
+    vl->addWidget(logoBox, 0, Qt::AlignHCenter);
 
-    auto* secBanner = new QFrame(host);
-    secBanner->setStyleSheet(QString("QFrame { background:%1; border:1px solid %2; border-radius:9px; }")
-                                 .arg(th.dark ? QString("#132A23") : QString("#ECFDF5"),
-                                      th.dark ? QString("#1F4B3D") : QString("#A7F3D0")));
-    auto* sl = new QHBoxLayout(secBanner);
-    sl->setContentsMargins(11, 8, 11, 8);
-    auto* secLbl = new QLabel("零密钥上云保障：所有大模型 API Key、搜索密钥与 MCP 环境变量严格仅留本机 DPAPI，绝不上传云端。", secBanner);
-    secLbl->setWordWrap(true);
-    secLbl->setStyleSheet(QString("font-size:11.5px; font-weight:500; color:%1; border:none; background:transparent;")
-                              .arg(th.dark ? QString("#6EE7B7") : QString("#065F46")));
-    sl->addWidget(secLbl);
-    vl->addWidget(secBanner);
+    vl->addSpacing(14);
 
-    // Server URL Row
-    auto* urlRow = new QHBoxLayout();
-    urlRow->setSpacing(6);
-    auto* urlLbl = new QLabel("云端地址：", host);
-    urlLbl->setStyleSheet(QString("font-size:12px; color:%1;").arg(th.inkSecondary.name()));
-    auto* urlEd = new QLineEdit(st.serverUrl.isEmpty() ? QString::fromLatin1(CloudSyncClient::kDefaultServerUrl) : st.serverUrl, host);
-    urlEd->setPlaceholderText("http://8.152.218.73/cloud/v1");
-    auto* pingBtn = new QPushButton("测试连通", host);
-    pingBtn->setFixedHeight(32);
-    pingBtn->setCursor(Qt::PointingHandCursor);
-    pingBtn->setStyleSheet(QString("QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:0 11px; font-size:11.5px; } QPushButton:hover { background:%4; }")
-                               .arg(th.surfaceSubtle.name(), th.inkPrimary.name(), th.border.name(), th.surfaceHover.name()));
-    urlRow->addWidget(urlLbl);
-    urlRow->addWidget(urlEd, 1);
-    urlRow->addWidget(pingBtn);
-    vl->addLayout(urlRow);
+    auto* formTitle = new QLabel("登录 AgentFlow", host);
+    formTitle->setAlignment(Qt::AlignCenter);
+    formTitle->setStyleSheet(QString("font-size:19px; font-weight:700; color:%1;").arg(th.inkPrimary.name()));
+    vl->addWidget(formTitle);
 
-    auto* tabs = new QTabWidget(host);
-    tabs->setStyleSheet(QString(
-        "QTabWidget::pane { background:%1; border:1px solid %2; border-radius:10px; padding:14px; }"
-        "QTabBar::tab { background:transparent; color:%3; padding:7px 18px; font-size:12.5px; font-weight:500; border-top-left-radius:8px; border-top-right-radius:8px; }"
-        "QTabBar::tab:selected { background:%1; color:%4; font-weight:700; border:1px solid %2; border-bottom:none; }"
-    ).arg(th.surfaceSubtle.name(), th.border.name(), th.inkSecondary.name(), th.inkPrimary.name()));
+    vl->addSpacing(22);
 
+    const QString inputQss = QString(
+        "QLineEdit { background:%1; color:%2; border:1px solid %3; border-radius:9px; padding:0 12px; font-size:13px; }"
+        "QLineEdit:hover { border-color:%4; }"
+        "QLineEdit:focus { background:%5; border-color:%6; }"
+    ).arg(th.dark ? QString("#131316") : QString("#FAFAFB"),
+          th.inkPrimary.name(),
+          th.border.name(),
+          th.borderHover.name(),
+          th.dark ? QString("#18181D") : QString("#FFFFFF"),
+          th.borderStrong.name());
+
+    const QString labelQss = QString("font-size:12px; font-weight:500; color:%1;").arg(th.inkSecondary.name());
+
+    const QString primaryCtaQss = QString(
+        "QPushButton { background:%1; color:%2; border:none; border-radius:9px; font-size:13.5px; font-weight:600; }"
+        "QPushButton:hover { background:%3; }"
+        "QPushButton:disabled { opacity:0.55; }"
+    ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name());
+
+    const QString textLinkQss = QString(
+        "QPushButton { background:transparent; color:%1; border:none; padding:2px 4px; font-size:12.5px; font-weight:600; }"
+        "QPushButton:hover { text-decoration:underline; }"
+    ).arg(th.inkPrimary.name());
+
+    auto makeFieldLbl = [&](const QString& text, QWidget* parentW) {
+        auto* l = new QLabel(text, parentW);
+        l->setStyleSheet(labelQss);
+        return l;
+    };
+
+    auto* stack = new QStackedWidget(host);
+
+    // ---- Page 0: Minimal Login ----
+    auto* loginPage = new QWidget(stack);
+    auto* lpl = new QVBoxLayout(loginPage);
+    lpl->setContentsMargins(0, 0, 0, 0);
+    lpl->setSpacing(0);
+
+    lpl->addWidget(makeFieldLbl("账号", loginPage));
+    lpl->addSpacing(6);
+    auto* loginAcctEd = new QLineEdit(loginPage);
+    loginAcctEd->setFixedHeight(40);
+    loginAcctEd->setPlaceholderText("用户名或邮箱");
+    loginAcctEd->setStyleSheet(inputQss);
+    lpl->addWidget(loginAcctEd);
+
+    lpl->addSpacing(14);
+
+    lpl->addWidget(makeFieldLbl("密码", loginPage));
+    lpl->addSpacing(6);
+    auto* loginPwEd = new QLineEdit(loginPage);
+    loginPwEd->setFixedHeight(40);
+    loginPwEd->setPlaceholderText("输入密码");
+    loginPwEd->setStyleSheet(inputQss);
+    attachPasswordToggle(loginPwEd, th);
+    lpl->addWidget(loginPwEd);
+
+    lpl->addSpacing(22);
+
+    auto* loginBtn = new QPushButton("登录", loginPage);
+    loginBtn->setFixedHeight(42);
+    loginBtn->setCursor(Qt::PointingHandCursor);
+    loginBtn->setStyleSheet(primaryCtaQss);
+    lpl->addWidget(loginBtn);
+
+    lpl->addSpacing(18);
+    auto* toRegRow = new QHBoxLayout();
+    toRegRow->addStretch(1);
+    auto* toRegHint = new QLabel("还没有账号？", loginPage);
+    toRegHint->setStyleSheet(QString("font-size:12.5px; color:%1;").arg(th.inkMuted.name()));
+    auto* toRegLink = new QPushButton("注册", loginPage);
+    toRegLink->setCursor(Qt::PointingHandCursor);
+    toRegLink->setStyleSheet(textLinkQss);
+    toRegRow->addWidget(toRegHint);
+    toRegRow->addWidget(toRegLink);
+    toRegRow->addStretch(1);
+    lpl->addLayout(toRegRow);
+    lpl->addStretch(1);
+
+    stack->addWidget(loginPage);
+
+    // ---- Page 1: Minimal Register ----
+    auto* regPage = new QWidget(stack);
+    auto* rpl = new QVBoxLayout(regPage);
+    rpl->setContentsMargins(0, 0, 0, 0);
+    rpl->setSpacing(0);
+
+    rpl->addWidget(makeFieldLbl("用户名", regPage));
+    rpl->addSpacing(6);
+    auto* regUserEd = new QLineEdit(regPage);
+    regUserEd->setFixedHeight(38);
+    regUserEd->setPlaceholderText("字母、数字或下划线");
+    regUserEd->setStyleSheet(inputQss);
+    rpl->addWidget(regUserEd);
+
+    rpl->addSpacing(12);
+
+    rpl->addWidget(makeFieldLbl("邮箱（选填）", regPage));
+    rpl->addSpacing(6);
+    auto* regEmailEd = new QLineEdit(regPage);
+    regEmailEd->setFixedHeight(38);
+    regEmailEd->setPlaceholderText("name@example.com");
+    regEmailEd->setStyleSheet(inputQss);
+    rpl->addWidget(regEmailEd);
+
+    rpl->addSpacing(12);
+
+    auto* pwRow = new QHBoxLayout();
+    pwRow->setSpacing(10);
+    auto* cPw1 = new QVBoxLayout();
+    cPw1->setSpacing(6);
+    cPw1->addWidget(makeFieldLbl("密码", regPage));
+    auto* regPwEd = new QLineEdit(regPage);
+    regPwEd->setFixedHeight(38);
+    regPwEd->setPlaceholderText("至少 8 位");
+    regPwEd->setStyleSheet(inputQss);
+    attachPasswordToggle(regPwEd, th);
+    cPw1->addWidget(regPwEd);
+
+    auto* cPw2 = new QVBoxLayout();
+    cPw2->setSpacing(6);
+    cPw2->addWidget(makeFieldLbl("确认密码", regPage));
+    auto* regPw2Ed = new QLineEdit(regPage);
+    regPw2Ed->setFixedHeight(38);
+    regPw2Ed->setPlaceholderText("再次输入");
+    regPw2Ed->setStyleSheet(inputQss);
+    attachPasswordToggle(regPw2Ed, th);
+    cPw2->addWidget(regPw2Ed);
+    pwRow->addLayout(cPw1, 1);
+    pwRow->addLayout(cPw2, 1);
+    rpl->addLayout(pwRow);
+
+    rpl->addSpacing(20);
+
+    auto* regBtn = new QPushButton("创建账号", regPage);
+    regBtn->setFixedHeight(42);
+    regBtn->setCursor(Qt::PointingHandCursor);
+    regBtn->setStyleSheet(primaryCtaQss);
+    rpl->addWidget(regBtn);
+
+    rpl->addSpacing(16);
+    auto* toLoginRow = new QHBoxLayout();
+    toLoginRow->addStretch(1);
+    auto* toLoginHint = new QLabel("已有账号？", regPage);
+    toLoginHint->setStyleSheet(QString("font-size:12.5px; color:%1;").arg(th.inkMuted.name()));
+    auto* toLoginLink = new QPushButton("返回登录", regPage);
+    toLoginLink->setCursor(Qt::PointingHandCursor);
+    toLoginLink->setStyleSheet(textLinkQss);
+    toLoginRow->addWidget(toLoginHint);
+    toLoginRow->addWidget(toLoginLink);
+    toLoginRow->addStretch(1);
+    rpl->addLayout(toLoginRow);
+    rpl->addStretch(1);
+
+    stack->addWidget(regPage);
+    vl->addWidget(stack, 1);
+
+    // Inline error/progress feedback (hidden when idle)
     auto* statusLbl = new QLabel("", host);
     statusLbl->setWordWrap(true);
-    statusLbl->setStyleSheet(QString("font-size:12px; color:%1;").arg(th.inkSecondary.name()));
-
-    // Tab 1: Login
-    auto* loginTab = new QWidget(tabs);
-    auto* lf = new QFormLayout(loginTab);
-    lf->setContentsMargins(6, 10, 6, 6);
-    lf->setSpacing(10);
-    auto* loginAcctEd = new QLineEdit(loginTab);
-    loginAcctEd->setPlaceholderText("输入用户名或邮箱");
-    auto* loginPwEd = new QLineEdit(loginTab);
-    loginPwEd->setEchoMode(QLineEdit::Password);
-    loginPwEd->setPlaceholderText("输入登录密码");
-    auto* loginSyncChk = new QCheckBox("登录后立即双向合并同步云端数据", loginTab);
-    loginSyncChk->setChecked(true);
-    auto* loginBtn = new QPushButton("登录账号", loginTab);
-    loginBtn->setFixedHeight(35);
-    loginBtn->setCursor(Qt::PointingHandCursor);
-    loginBtn->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:none; border-radius:8px; font-size:13px; font-weight:600; }"
-        "QPushButton:hover { background:%3; }"
-    ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name()));
-    lf->addRow("账号：", loginAcctEd);
-    lf->addRow("密码：", loginPwEd);
-    lf->addRow("", loginSyncChk);
-    lf->addRow("", loginBtn);
-    tabs->addTab(loginTab, "账号登录");
-
-    // Tab 2: Register
-    auto* regTab = new QWidget(tabs);
-    auto* rf = new QFormLayout(regTab);
-    rf->setContentsMargins(6, 8, 6, 6);
-    rf->setSpacing(9);
-    auto* regUserEd = new QLineEdit(regTab);
-    regUserEd->setPlaceholderText("3~32 位字母/数字/下划线，如 zyf_dev");
-    auto* regEmailEd = new QLineEdit(regTab);
-    regEmailEd->setPlaceholderText("可选，用于邮箱登录");
-    auto* regNickEd = new QLineEdit(regTab);
-    regNickEd->setPlaceholderText("可选，侧边栏显示昵称");
-    auto* regPwEd = new QLineEdit(regTab);
-    regPwEd->setEchoMode(QLineEdit::Password);
-    regPwEd->setPlaceholderText("至少 8 位密码");
-    auto* regPw2Ed = new QLineEdit(regTab);
-    regPw2Ed->setEchoMode(QLineEdit::Password);
-    regPw2Ed->setPlaceholderText("再次输入密码确认");
-    auto* regBtn = new QPushButton("注册并立即上云备份", regTab);
-    regBtn->setFixedHeight(35);
-    regBtn->setCursor(Qt::PointingHandCursor);
-    regBtn->setStyleSheet(loginBtn->styleSheet());
-    rf->addRow("用户名*：", regUserEd);
-    rf->addRow("邮箱：", regEmailEd);
-    rf->addRow("显示昵称：", regNickEd);
-    rf->addRow("密码*：", regPwEd);
-    rf->addRow("确认密码*：", regPw2Ed);
-    rf->addRow("", regBtn);
-    tabs->addTab(regTab, "注册新账号");
-
-    vl->addWidget(tabs, 1);
+    statusLbl->setVisible(false);
     vl->addWidget(statusLbl);
 
-    auto* foot = new QHBoxLayout();
-    foot->addStretch(1);
-    auto* closeBtn = new QPushButton("暂不登录", host);
-    closeBtn->setFixedHeight(30);
-    closeBtn->setCursor(Qt::PointingHandCursor);
-    connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
-    foot->addWidget(closeBtn);
-    vl->addLayout(foot);
+    auto setFeedback = [th, statusLbl](const QString& kind, const QString& msg) {
+        if (msg.isEmpty()) {
+            statusLbl->setVisible(false);
+            return;
+        }
+        QString bg = th.surfaceSubtle.name();
+        QString bd = th.border.name();
+        QString fg = th.inkSecondary.name();
+        if (kind == "error") {
+            bg = th.dark ? "#281519" : "#FEF2F2";
+            bd = th.dark ? "#5C222B" : "#FECACA";
+            fg = th.dark ? "#FCA5A5" : "#B91C1C";
+        }
+        statusLbl->setText(msg);
+        statusLbl->setStyleSheet(QString("font-size:11.5px; color:%1; background:%2; border:1px solid %3; border-radius:8px; padding:7px 10px;")
+                                     .arg(fg, bg, bd));
+        statusLbl->setVisible(true);
+    };
+
+    auto switchMode = [this, stack, formTitle, setFeedback, loginAcctEd, regUserEd](int idx) {
+        stack->setCurrentIndex(idx);
+        setFeedback("", "");
+        setWindowTitle(idx == 0 ? "登录" : "注册");
+        formTitle->setText(idx == 0 ? "登录 AgentFlow" : "创建账号");
+        if (idx == 0) {
+            loginAcctEd->setFocus();
+        } else {
+            regUserEd->setFocus();
+        }
+    };
+    switchMode(0);
+
+    connect(toRegLink, &QPushButton::clicked, host, [switchMode]() { switchMode(1); });
+    connect(toLoginLink, &QPushButton::clicked, host, [switchMode]() { switchMode(0); });
 
     QPointer<CloudAccountDialog> guard(this);
-    connect(pingBtn, &QPushButton::clicked, host, [this, guard, urlEd, pingBtn, statusLbl]() {
-        if (!cloud_) return;
-        pingBtn->setEnabled(false);
-        statusLbl->setText("正在测试云端服务器连通性…");
-        cloud_->checkHealth(urlEd->text().trimmed(), [guard, pingBtn, statusLbl](bool ok, const QString& info) {
-            if (!guard) return;
-            pingBtn->setEnabled(true);
-            statusLbl->setText(ok ? ("✓ 连接正常：" + info) : ("× 连接失败：" + info));
-        });
-    });
 
-    connect(loginBtn, &QPushButton::clicked, host, [this, guard, urlEd, loginAcctEd, loginPwEd, loginSyncChk, loginBtn, statusLbl]() {
+    auto doLogin = [this, guard, serverUrl, loginAcctEd, loginPwEd, loginBtn, setFeedback]() {
         if (!cloud_) return;
         const QString acct = loginAcctEd->text().trimmed();
         const QString pw = loginPwEd->text();
         if (acct.isEmpty() || pw.isEmpty()) {
-            statusLbl->setText("× 请输入账号和密码。");
+            setFeedback("error", "请输入账号和密码。");
             return;
         }
         loginBtn->setEnabled(false);
-        statusLbl->setText("正在验证账号并登录…");
-        const bool doSync = loginSyncChk->isChecked();
-        cloud_->login(urlEd->text().trimmed(), acct, pw, [guard, loginBtn, statusLbl, doSync](CloudAuthResult r) {
+        loginBtn->setText("登录中…");
+        setFeedback("", "");
+        cloud_->login(serverUrl, acct, pw, [guard, loginBtn, setFeedback](CloudAuthResult r) {
             if (!guard) return;
             if (!r.ok) {
                 loginBtn->setEnabled(true);
-                statusLbl->setText("× " + r.error);
+                loginBtn->setText("登录");
+                setFeedback("error", r.error);
                 return;
             }
             guard->syncedOrChanged_ = true;
-            if (!doSync) {
-                guard->rebuildUi();
-                return;
-            }
-            statusLbl->setText("登录成功，正在双向同步个人智能体、工具与配置…");
+            loginBtn->setText("同步中…");
             guard->cloud_->syncNow("smart", [guard](CloudSyncResult sr) {
                 if (!guard) return;
                 if (sr.ok) {
-                    QMessageBox::information(guard, "登录并同步完成",
-                                             QString("已登录为 %1，云端版本 v%2。\n本机已有 API Key / MCP 密钥已安全保留（受保护 %3 项）。")
-                                                 .arg(guard->cloud_->accountState().displayName)
-                                                 .arg(sr.revision)
-                                                 .arg(sr.pulled.localSecretsPreserved));
+                    guard->pendingToast_ = QString("已同步 · v%1").arg(sr.revision);
+                    guard->pendingToastIsError_ = false;
                 } else {
-                    QMessageBox::warning(guard, "已登录（首次同步提示）", sr.error);
+                    guard->pendingToast_ = "同步提示：" + sr.error;
+                    guard->pendingToastIsError_ = true;
                 }
                 guard->rebuildUi();
             });
         });
-    });
+    };
 
-    connect(regBtn, &QPushButton::clicked, host, [this, guard, urlEd, regUserEd, regEmailEd, regNickEd, regPwEd, regPw2Ed, regBtn, statusLbl]() {
+    connect(loginBtn, &QPushButton::clicked, host, doLogin);
+    connect(loginPwEd, &QLineEdit::returnPressed, host, doLogin);
+
+    auto doRegister = [this, guard, serverUrl, regUserEd, regEmailEd, regPwEd, regPw2Ed, regBtn, setFeedback]() {
         if (!cloud_) return;
         const QString u = regUserEd->text().trimmed();
         const QString pw = regPwEd->text();
+        if (u.size() < 3) {
+            setFeedback("error", "用户名至少 3 位字符。");
+            return;
+        }
+        if (pw.size() < 8) {
+            setFeedback("error", "密码至少 8 位。");
+            return;
+        }
         if (pw != regPw2Ed->text()) {
-            statusLbl->setText("× 两次输入的密码不一致。");
+            setFeedback("error", "两次输入的密码不一致。");
             return;
         }
         regBtn->setEnabled(false);
-        statusLbl->setText("正在注册云端账号…");
-        cloud_->registerAccount(urlEd->text().trimmed(), u, regEmailEd->text().trimmed(), pw, regNickEd->text().trimmed(),
-                                [guard, regBtn, statusLbl](CloudAuthResult r) {
+        regBtn->setText("创建中…");
+        setFeedback("", "");
+        cloud_->registerAccount(serverUrl, u, regEmailEd->text().trimmed(), pw, u,
+                                [guard, regBtn, setFeedback](CloudAuthResult r) {
                                     if (!guard) return;
                                     if (!r.ok) {
                                         regBtn->setEnabled(true);
-                                        statusLbl->setText("× " + r.error);
+                                        regBtn->setText("创建账号");
+                                        setFeedback("error", r.error);
                                         return;
                                     }
                                     guard->syncedOrChanged_ = true;
-                                    statusLbl->setText("注册成功！正在将当前智能体、工具与配置首次脱敏上传…");
+                                    regBtn->setText("同步中…");
                                     guard->cloud_->syncNow("smart", [guard](CloudSyncResult sr) {
                                         if (!guard) return;
                                         if (sr.ok) {
-                                            QMessageBox::information(guard, "注册并上云成功",
-                                                                     QString("欢迎你，%1！首次云端备份已完成（v%2）。")
-                                                                         .arg(guard->cloud_->accountState().displayName)
-                                                                         .arg(sr.revision));
+                                            guard->pendingToast_ = QString("账号已创建并完成同步 · v%1").arg(sr.revision);
+                                            guard->pendingToastIsError_ = false;
+                                        } else {
+                                            guard->pendingToast_ = "同步提示：" + sr.error;
+                                            guard->pendingToastIsError_ = true;
                                         }
                                         guard->rebuildUi();
                                     });
                                 });
-    });
+    };
+
+    connect(regBtn, &QPushButton::clicked, host, doRegister);
+    connect(regPw2Ed, &QLineEdit::returnPressed, host, doRegister);
 
     return host;
 }
@@ -1792,212 +1919,268 @@ QWidget* CloudAccountDialog::buildDashboardView() {
 
     auto* host = new QWidget(this);
     auto* vl = new QVBoxLayout(host);
-    vl->setContentsMargins(0, 0, 0, 0);
-    vl->setSpacing(12);
+    vl->setContentsMargins(24, 22, 24, 18);
+    vl->setSpacing(14);
 
-    // 1. Account Profile Card
+    // 1. Clean Profile Header
     auto* profCard = new QFrame(host);
     profCard->setStyleSheet(QString("QFrame { background:%1; border:1px solid %2; border-radius:12px; }")
                                 .arg(th.surfaceSubtle.name(), th.border.name()));
     auto* pl = new QHBoxLayout(profCard);
-    pl->setContentsMargins(14, 12, 14, 12);
+    pl->setContentsMargins(16, 14, 16, 14);
     pl->setSpacing(12);
 
-    const QString initial = (st.displayName.isEmpty() ? st.username : st.displayName).left(1).toUpper();
+    const QString shownName = st.displayName.isEmpty() ? st.username : st.displayName;
+    const QString initial = shownName.left(1).toUpper();
     auto* avatar = new QLabel(initial.isEmpty() ? "U" : initial, profCard);
-    avatar->setFixedSize(42, 42);
+    avatar->setFixedSize(44, 44);
     avatar->setAlignment(Qt::AlignCenter);
-    avatar->setStyleSheet(QString("background:%1; color:%2; border:none; border-radius:21px; font-size:17px; font-weight:700;")
+    avatar->setStyleSheet(QString("background:%1; color:%2; border:none; border-radius:22px; font-size:17px; font-weight:700;")
                               .arg(th.primaryBtnBg.name(), th.primaryBtnFg.name()));
     pl->addWidget(avatar);
 
     auto* infoCol = new QVBoxLayout();
-    infoCol->setSpacing(2);
-    auto* nmLbl = new QLabel(QString("%1  (@%2)").arg(st.displayName.isEmpty() ? st.username : st.displayName, st.username), profCard);
-    nmLbl->setStyleSheet(QString("font-size:14px; font-weight:700; color:%1; border:none;").arg(th.inkPrimary.name()));
-    auto* subLbl = new QLabel(QString("%1%2")
-                                  .arg(st.email.isEmpty() ? QString("未绑定邮箱") : st.email,
-                                       QString(" · 云端：%1").arg(st.serverUrl)),
-                              profCard);
-    subLbl->setStyleSheet(QString("font-size:11.5px; color:%1; border:none;").arg(th.inkSecondary.name()));
-    infoCol->addWidget(nmLbl);
+    infoCol->setContentsMargins(0, 0, 0, 0);
+    infoCol->setSpacing(3);
+
+    auto* nameRow = new QHBoxLayout();
+    nameRow->setSpacing(8);
+    auto* nmLbl = new QLabel(shownName, profCard);
+    nmLbl->setStyleSheet(QString("font-size:15px; font-weight:700; color:%1; border:none;").arg(th.inkPrimary.name()));
+    auto* revPill = new QLabel(st.lastRevision > 0 ? QString("v%1").arg(st.lastRevision) : QString("未同步"), profCard);
+    revPill->setFixedHeight(20);
+    revPill->setAlignment(Qt::AlignCenter);
+    revPill->setStyleSheet(QString("font-size:10.5px; font-weight:600; color:%1; background:%2; border:none; border-radius:6px; padding:0 7px;")
+                               .arg(st.lastRevision > 0 ? (th.dark ? QString("#6EE7B7") : QString("#047857")) : th.inkSecondary.name(),
+                                    st.lastRevision > 0 ? (th.dark ? QString("#102920") : QString("#ECFDF5")) : th.surfaceHover.name()));
+    nameRow->addWidget(nmLbl, 0, Qt::AlignVCenter);
+    nameRow->addWidget(revPill, 0, Qt::AlignVCenter);
+    nameRow->addStretch(1);
+
+    auto* subLbl = new QLabel(st.email.isEmpty() ? ("@" + st.username) : st.email, profCard);
+    subLbl->setStyleSheet(QString("font-size:12px; color:%1; border:none;").arg(th.inkSecondary.name()));
+    infoCol->addLayout(nameRow);
     infoCol->addWidget(subLbl);
     pl->addLayout(infoCol, 1);
 
-    auto* logoutBtn = new QPushButton("退出登录", profCard);
-    logoutBtn->setFixedHeight(28);
-    logoutBtn->setCursor(Qt::PointingHandCursor);
-    logoutBtn->setStyleSheet(QString("QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:7px; padding:0 10px; font-size:11.5px; } QPushButton:hover { background:%3; }")
-                                 .arg(th.dark ? QString("#FCA5A5") : QString("#DC2626"), th.border.name(), th.surfaceHover.name()));
-    pl->addWidget(logoutBtn);
-    vl->addWidget(profCard);
-
-    // 2. Sync Scope Summary Card
-    auto* scopeCard = new QFrame(host);
-    scopeCard->setStyleSheet(QString("QFrame { background:%1; border:1px solid %2; border-radius:12px; }")
-                                 .arg(th.surfaceSubtle.name(), th.border.name()));
-    auto* scl = new QVBoxLayout(scopeCard);
-    scl->setContentsMargins(14, 12, 14, 12);
-    scl->setSpacing(6);
-
-    auto* scTitle = new QLabel("云端同步范围（实时统计）", scopeCard);
-    scTitle->setStyleSheet(QString("font-size:12.5px; font-weight:700; color:%1; border:none;").arg(th.inkPrimary.name()));
-    scl->addWidget(scTitle);
-
-    const QString scopeText = QString(
-        "✓ 个人智能体 / 画布蓝图：%1 个工作流 · %2 个蓝图\n"
-        "✓ 个人自定义工具：%3 个（自动剥离鉴权 Header）· 工具库策略配置\n"
-        "✓ MCP 连接器与已安装 Skill：%4 个 MCP · %5 个 Skill\n"
-        "✓ 软件偏好与模型商元数据：%6 项配置 · %7 个模型商\n"
-        "✓ 跨会话项目经验记忆：%8 条\n"
-        "🔒 严格永不上云（仅留本机 DPAPI）：API Key、搜索密钥、MCP 环境变量/Headers")
-        .arg(snap.value("workflows").toArray().size())
-        .arg(snap.value("blueprints").toArray().size())
-        .arg(snap.value("customTools").toArray().size())
-        .arg(snap.value("mcpServers").toArray().size())
-        .arg(snap.value("skills").toArray().size())
-        .arg(snap.value("settings").toObject().size())
-        .arg(snap.value("providers").toArray().size())
-        .arg(snap.value("projectMemories").toArray().size());
-    auto* scopeLbl = new QLabel(scopeText, scopeCard);
-    scopeLbl->setWordWrap(true);
-    scopeLbl->setStyleSheet(QString("font-size:12px; line-height:1.5; color:%1; border:none;").arg(th.inkSecondary.name()));
-    scl->addWidget(scopeLbl);
-    vl->addWidget(scopeCard);
-
-    // 3. Auto-sync option & Live sync status
-    auto* autoChk = new QCheckBox("启用自动云同步（启动时自动拉取合并，修改智能体/工具/配置后自动脱敏备份）", host);
-    autoChk->setChecked(st.autoSync);
-    connect(autoChk, &QCheckBox::toggled, host, [this](bool c) {
-        if (cloud_) cloud_->setAutoSyncEnabled(c);
-    });
-    vl->addWidget(autoChk);
-
-    auto* statusLbl = new QLabel(
-        st.lastRevision > 0
-            ? QString("当前同步版本：v%1  ·  最近同步：%2").arg(st.lastRevision).arg(st.lastSyncAt.isEmpty() ? QString("刚刚") : st.lastSyncAt)
-            : QString("尚未完成首次云端同步，点击下方按钮即可立即同步。"),
-        host);
-    statusLbl->setWordWrap(true);
-    statusLbl->setStyleSheet(QString("font-size:12px; color:%1; background:%2; border:1px solid %3; border-radius:8px; padding:8px 10px;")
-                                 .arg(th.inkSecondary.name(), th.surfaceSubtle.name(), th.border.name()));
-    vl->addWidget(statusLbl);
-
-    // 4. Sync Action Buttons
-    auto* actRow = new QHBoxLayout();
-    actRow->setSpacing(8);
-    auto* smartBtn = new QPushButton("立即双向同步", host);
+    auto* smartBtn = new QPushButton("  同步", profCard);
+    smartBtn->setIcon(renderVectorIcon(IconId::Repeat, th.primaryBtnFg, 14));
     smartBtn->setFixedHeight(34);
     smartBtn->setCursor(Qt::PointingHandCursor);
     smartBtn->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:none; border-radius:8px; padding:0 16px; font-size:12.5px; font-weight:600; }"
+        "QPushButton { background:%1; color:%2; border:none; border-radius:8px; padding:0 14px; font-size:12.5px; font-weight:600; }"
         "QPushButton:hover { background:%3; }"
     ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name()));
 
     const QString secBtnQss = QString(
-        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:0 12px; font-size:12px; }"
+        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:0 11px; font-size:12px; font-weight:500; }"
         "QPushButton:hover { background:%4; border-color:%5; }"
-    ).arg(th.surfaceSubtle.name(), th.inkPrimary.name(), th.border.name(), th.surfaceHover.name(), th.borderHover.name());
+    ).arg(th.surface.name(), th.inkPrimary.name(), th.border.name(), th.surfaceHover.name(), th.borderHover.name());
 
-    auto* pullBtn = new QPushButton("仅拉取合并", host);
-    pullBtn->setFixedHeight(34);
-    pullBtn->setCursor(Qt::PointingHandCursor);
-    pullBtn->setStyleSheet(secBtnQss);
+    auto* moreBtn = new QPushButton("更多 ▾", profCard);
+    moreBtn->setFixedHeight(34);
+    moreBtn->setCursor(Qt::PointingHandCursor);
+    moreBtn->setStyleSheet(secBtnQss);
 
-    auto* pushBtn = new QPushButton("以本机覆盖云端", host);
-    pushBtn->setFixedHeight(34);
-    pushBtn->setCursor(Qt::PointingHandCursor);
-    pushBtn->setStyleSheet(secBtnQss);
+    pl->addWidget(smartBtn);
+    pl->addWidget(moreBtn);
+    vl->addWidget(profCard);
 
-    actRow->addWidget(smartBtn);
-    actRow->addWidget(pullBtn);
-    actRow->addWidget(pushBtn);
-    actRow->addStretch(1);
-    vl->addLayout(actRow);
+    // 2. Clean 2x4 Asset Grid
+    auto* bento = new QGridLayout();
+    bento->setSpacing(9);
+    auto addStatTile = [&](int row, int col, IconId icon, const QString& name, int count) {
+        auto* tile = new QFrame(host);
+        tile->setFixedHeight(68);
+        tile->setStyleSheet(QString("QFrame { background:%1; border:1px solid %2; border-radius:10px; }")
+                                .arg(th.surfaceSubtle.name(), th.border.name()));
+        auto* tl = new QVBoxLayout(tile);
+        tl->setContentsMargins(12, 9, 12, 9);
+        tl->setSpacing(4);
+
+        auto* top = new QHBoxLayout();
+        top->setSpacing(6);
+        auto* ic = new QLabel(tile);
+        ic->setPixmap(renderVectorPixmap(icon, 13, th.inkSecondary, 1.6));
+        ic->setStyleSheet("border:none;");
+        auto* nm = new QLabel(name, tile);
+        nm->setStyleSheet(QString("font-size:11.5px; color:%1; border:none;").arg(th.inkSecondary.name()));
+        top->addWidget(ic);
+        top->addWidget(nm, 1);
+        tl->addLayout(top);
+
+        auto* num = new QLabel(QString::number(count), tile);
+        num->setStyleSheet(QString("font-size:18px; font-weight:700; color:%1; border:none;").arg(th.inkPrimary.name()));
+        tl->addWidget(num);
+
+        bento->addWidget(tile, row, col);
+    };
+
+    addStatTile(0, 0, IconId::Layers, "智能体", snap.value("workflows").toArray().size());
+    addStatTile(0, 1, IconId::Bookmark, "蓝图", snap.value("blueprints").toArray().size());
+    addStatTile(0, 2, IconId::Wrench, "工具", snap.value("customTools").toArray().size());
+    addStatTile(0, 3, IconId::Plug, "MCP", snap.value("mcpServers").toArray().size());
+    addStatTile(1, 0, IconId::Sparkles, "Skill", snap.value("skills").toArray().size());
+    addStatTile(1, 1, IconId::Sliders, "配置", snap.value("settings").toObject().size());
+    addStatTile(1, 2, IconId::Cpu, "模型", snap.value("providers").toArray().size());
+    addStatTile(1, 3, IconId::History, "记忆", snap.value("projectMemories").toArray().size());
+    vl->addLayout(bento);
+
+    // 3. Auto-Sync Single Row
+    auto* prefCard = new QFrame(host);
+    prefCard->setStyleSheet(QString("QFrame { background:%1; border:1px solid %2; border-radius:10px; }")
+                                .arg(th.surfaceSubtle.name(), th.border.name()));
+    auto* pfl = new QHBoxLayout(prefCard);
+    pfl->setContentsMargins(14, 11, 14, 11);
+    auto* autoT = new QLabel("自动同步", prefCard);
+    autoT->setStyleSheet(QString("font-size:13px; font-weight:600; color:%1; border:none;").arg(th.inkPrimary.name()));
+    auto* autoSw = new ToggleSwitch(prefCard);
+    autoSw->setColors(th.toggleOff, th.toggleOn, th.toggleKnob);
+    autoSw->setChecked(st.autoSync);
+    connect(autoSw, &QAbstractButton::toggled, host, [this](bool c) {
+        if (cloud_) cloud_->setAutoSyncEnabled(c);
+    });
+    pfl->addWidget(autoT);
+    pfl->addStretch(1);
+    pfl->addWidget(autoSw);
+    vl->addWidget(prefCard);
+
+    // 4. Inline Feedback (Hidden when idle)
+    auto* toastLbl = new QLabel("", host);
+    toastLbl->setWordWrap(true);
+    toastLbl->setVisible(false);
+    auto setToast = [th, toastLbl](const QString& kind, const QString& text) {
+        if (text.isEmpty()) {
+            toastLbl->setVisible(false);
+            return;
+        }
+        QString bg = th.surfaceSubtle.name();
+        QString bd = th.border.name();
+        QString fg = th.inkSecondary.name();
+        if (kind == "error") {
+            bg = th.dark ? "#281519" : "#FEF2F2";
+            bd = th.dark ? "#5C222B" : "#FECACA";
+            fg = th.dark ? "#FCA5A5" : "#B91C1C";
+        } else if (kind == "success") {
+            bg = th.dark ? "#10241D" : "#ECFDF5";
+            bd = th.dark ? "#1D4D3C" : "#A7F3D0";
+            fg = th.dark ? "#6EE7B7" : "#065F46";
+        }
+        toastLbl->setText(text);
+        toastLbl->setStyleSheet(QString("font-size:11.5px; color:%1; background:%2; border:1px solid %3; border-radius:8px; padding:7px 11px;")
+                                    .arg(fg, bg, bd));
+        toastLbl->setVisible(true);
+    };
+    if (!pendingToast_.isEmpty()) {
+        setToast(pendingToastIsError_ ? "error" : "success", pendingToast_);
+        pendingToast_.clear();
+        pendingToastIsError_ = false;
+    }
+    vl->addWidget(toastLbl);
+
     vl->addStretch(1);
 
     auto* foot = new QHBoxLayout();
-    auto* chPwBtn = new QPushButton("修改密码…", host);
-    chPwBtn->setFixedHeight(30);
-    chPwBtn->setCursor(Qt::PointingHandCursor);
-    chPwBtn->setStyleSheet(secBtnQss);
-    foot->addWidget(chPwBtn);
-    foot->addStretch(1);
+    auto* lastLbl = new QLabel(st.lastSyncAt.isEmpty() ? QString("") : ("最近同步：" + st.lastSyncAt), host);
+    lastLbl->setStyleSheet(QString("font-size:11.5px; color:%1;").arg(th.inkMuted.name()));
     auto* doneBtn = new QPushButton("完成", host);
-    doneBtn->setFixedHeight(30);
+    doneBtn->setFixedHeight(32);
     doneBtn->setCursor(Qt::PointingHandCursor);
+    doneBtn->setStyleSheet(secBtnQss);
     connect(doneBtn, &QPushButton::clicked, this, &QDialog::accept);
+    foot->addWidget(lastLbl);
+    foot->addStretch(1);
     foot->addWidget(doneBtn);
     vl->addLayout(foot);
 
+    // Actions
     QPointer<CloudAccountDialog> guard(this);
-    auto runSync = [this, guard, smartBtn, pullBtn, pushBtn, statusLbl](const QString& mode, bool forcePush) {
+    auto runSync = [this, guard, smartBtn, moreBtn, setToast](const QString& mode, bool forcePush) {
         if (!cloud_) return;
         smartBtn->setEnabled(false);
-        pullBtn->setEnabled(false);
-        pushBtn->setEnabled(false);
-        statusLbl->setText(mode == "pull" ? "正在拉取云端数据并安全合并…"
-                                          : (mode == "push" ? "正在脱敏打包并上传本机配置…" : "正在执行双向智能同步…"));
-        cloud_->syncNow(mode, [guard, smartBtn, pullBtn, pushBtn, statusLbl](CloudSyncResult r) {
+        moreBtn->setEnabled(false);
+        smartBtn->setText("  同步中…");
+        setToast("", "");
+        cloud_->syncNow(mode, [guard, smartBtn, moreBtn, setToast](CloudSyncResult r) {
             if (!guard) return;
-            smartBtn->setEnabled(true);
-            pullBtn->setEnabled(true);
-            pushBtn->setEnabled(true);
             if (!r.ok) {
-                statusLbl->setText("× 同步失败：" + r.error);
+                smartBtn->setEnabled(true);
+                moreBtn->setEnabled(true);
+                smartBtn->setText("  同步");
+                setToast("error", "同步失败：" + r.error);
                 return;
             }
             guard->syncedOrChanged_ = true;
-            statusLbl->setText(
-                QString("✓ 同步成功（云端版本 v%1 · %2）\n合并：智能体 %3 · 自定义工具 %4 · MCP %5 · Skill %6 · 模型商 %7 · 配置 %8 · 记忆 %9（已安全保留本机密钥 %10 项）")
-                    .arg(r.revision)
-                    .arg(r.updatedAt)
-                    .arg(r.pulled.workflowsMerged)
-                    .arg(r.pulled.customToolsMerged)
-                    .arg(r.pulled.mcpServersMerged)
-                    .arg(r.pulled.skillsRestored)
-                    .arg(r.pulled.providersMerged)
-                    .arg(r.pulled.settingsApplied)
-                    .arg(r.pulled.memoriesMerged)
-                    .arg(r.pulled.localSecretsPreserved));
+            guard->pendingToast_ = QString("同步完成 · v%1").arg(r.revision);
+            guard->pendingToastIsError_ = false;
+            guard->rebuildUi();
         }, forcePush);
     };
 
     connect(smartBtn, &QPushButton::clicked, host, [runSync]() { runSync("smart", false); });
-    connect(pullBtn, &QPushButton::clicked, host, [runSync]() { runSync("pull", false); });
-    connect(pushBtn, &QPushButton::clicked, host, [this, runSync]() {
-        if (QMessageBox::question(this, "覆盖云端确认",
-                                  "将以本机脱敏后的智能体、工具与配置覆盖云端当前版本（云端保留最近 10 次历史快照），是否继续？",
-                                  QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
-            runSync("push", true);
-        }
-    });
 
-    connect(logoutBtn, &QPushButton::clicked, host, [this, guard]() {
-        if (!cloud_) return;
-        if (QMessageBox::question(this, "退出云端账号", "退出后本机数据与 API Key 均会保留，确定退出登录？",
-                                  QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes) return;
-        cloud_->logout([guard](bool) {
-            if (!guard) return;
-            guard->syncedOrChanged_ = true;
-            guard->rebuildUi();
-        });
-    });
+    connect(moreBtn, &QPushButton::clicked, host, [this, guard, moreBtn, runSync, setToast]() {
+        auto* menu = new CleanMenu(theme_, this);
+        menu->setAttribute(Qt::WA_DeleteOnClose);
 
-    connect(chPwBtn, &QPushButton::clicked, host, [this, guard, statusLbl]() {
-        if (!cloud_) return;
-        bool ok1 = false, ok2 = false;
-        const QString oldPw = QInputDialog::getText(this, "修改密码", "请输入原密码：", QLineEdit::Password, {}, &ok1);
-        if (!ok1 || oldPw.isEmpty()) return;
-        const QString newPw = QInputDialog::getText(this, "修改密码", "请输入新密码（至少 8 位）：", QLineEdit::Password, {}, &ok2);
-        if (!ok2 || newPw.size() < 8) {
-            QMessageBox::warning(this, "提示", "新密码长度至少 8 位。");
-            return;
-        }
-        cloud_->changePassword(oldPw, newPw, [guard, statusLbl](bool ok, const QString& err) {
-            if (!guard) return;
-            statusLbl->setText(ok ? "✓ 密码修改成功，请重新登录以刷新设备令牌。" : ("× 修改失败：" + err));
+        auto* actPull = menu->addAction("从云端拉取");
+        connect(actPull, &QAction::triggered, this, [runSync]() { runSync("pull", false); });
+
+        auto* actPush = menu->addAction("覆盖云端…");
+        connect(actPush, &QAction::triggered, this, [this, runSync]() {
+            if (QMessageBox::question(this, "覆盖云端",
+                                      "确定以本机数据覆盖云端当前版本？",
+                                      QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
+                runSync("push", true);
+            }
         });
+
+        menu->addSeparator();
+
+        auto* actChPw = menu->addAction("修改密码…");
+        connect(actChPw, &QAction::triggered, this, [this, guard, setToast]() {
+            if (!cloud_) return;
+            bool ok1 = false, ok2 = false;
+            const QString oldPw = QInputDialog::getText(this, "修改密码", "原密码：", QLineEdit::Password, {}, &ok1);
+            if (!ok1 || oldPw.isEmpty()) return;
+            const QString newPw = QInputDialog::getText(this, "修改密码", "新密码（至少 8 位）：", QLineEdit::Password, {}, &ok2);
+            if (!ok2 || newPw.size() < 8) {
+                setToast("error", "新密码至少 8 位。");
+                return;
+            }
+            cloud_->changePassword(oldPw, newPw, [guard, setToast](bool ok, const QString& err) {
+                if (!guard) return;
+                setToast(ok ? "success" : "error", ok ? "密码已修改。" : err);
+            });
+        });
+
+        auto* actSrv = menu->addAction("服务器地址…");
+        connect(actSrv, &QAction::triggered, this, [this, guard, setToast]() {
+            if (!cloud_) return;
+            bool ok = false;
+            const QString cur = cloud_->accountState().serverUrl;
+            const QString next = QInputDialog::getText(this, "服务器地址", "云端 API 地址：", QLineEdit::Normal, cur, &ok);
+            if (ok && !next.trimmed().isEmpty()) {
+                cloud_->setServerUrl(next.trimmed());
+                setToast("success", "服务器地址已更新。");
+            }
+        });
+
+        menu->addSeparator();
+
+        auto* actLogout = menu->addAction("退出登录");
+        connect(actLogout, &QAction::triggered, this, [this, guard]() {
+            if (!cloud_) return;
+            if (QMessageBox::question(this, "退出登录", "确定退出当前账号？",
+                                      QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes) return;
+            cloud_->logout([guard](bool) {
+                if (!guard) return;
+                guard->syncedOrChanged_ = true;
+                guard->rebuildUi();
+            });
+        });
+
+        menu->popup(moreBtn->mapToGlobal(QPoint(0, moreBtn->height() + 4)));
     });
 
     return host;

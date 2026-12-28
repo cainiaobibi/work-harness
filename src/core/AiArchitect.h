@@ -51,6 +51,12 @@ struct StaticAuditReport {
     QJsonObject toJson() const;
 };
 
+struct AuditEnvironmentContext {
+    QHash<QString, bool> pluginEnabledBySlug;
+    QSet<QString> enabledMcpToolKeys;   // "<pluginSlug>:<serverKey>:<toolName>" and qualifiedName
+    QSet<QString> enabledLibraryTools;
+};
+
 struct GraphPatch {
     QString mode = "patch"; // "replace" | "patch"
     QString workflowName;
@@ -98,7 +104,7 @@ public:
     // Deterministic 0-Token Core Utilities (instant, offline-capable)
     static void autoLayoutGraph(WorkflowGraph& graph);
     static WorkflowGraph applyGraphPatch(const WorkflowGraph& current, const GraphPatch& patch);
-    static StaticAuditReport runStaticAudit(const WorkflowGraph& graph);
+    static StaticAuditReport runStaticAudit(const WorkflowGraph& graph, const AuditEnvironmentContext* envCtx = nullptr);
     static GraphPatch buildStaticAutoFixPatch(const WorkflowGraph& graph);
 
     // Layer 1 — 宏观层：一句话生成或重塑整个工作流

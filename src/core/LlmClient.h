@@ -3,8 +3,11 @@
 #include "core/Models.h"
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QMultiHash>
 #include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QObject>
+#include <QPointer>
 #include <QStringList>
 #include <functional>
 #include <vector>
@@ -98,8 +101,12 @@ public:
         int maxTokens,
         int timeoutMs,
         std::function<void(AgentTurnResponse)> callback,
-        std::function<void(const LlmStreamDelta&)> onProgress = nullptr
+        std::function<void(const LlmStreamDelta&)> onProgress = nullptr,
+        quint64 cancelTag = 0
     );
+
+    // Immediately abort any active in-flight LLM HTTP/SSE replies associated with `cancelTag`
+    void abortByTag(quint64 cancelTag);
 
     void testProvider(const ProviderConfig& provider, std::function<void(LlmResponse)> callback);
 
@@ -125,6 +132,7 @@ public:
 
 private:
     QNetworkAccessManager* nam_ = nullptr; // owned by QObject parent tree (this)
+    QMultiHash<quint64, QPointer<QNetworkReply>> taggedReplies_;
 };
 
 } // namespace af

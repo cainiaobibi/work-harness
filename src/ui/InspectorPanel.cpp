@@ -543,12 +543,16 @@ void InspectorPanel::buildNodeView() {
             lay->addWidget(addBtn);
 
             // Output Protocol
-            lay->addWidget(makeMutedLabel("输出协议", th, body));
+            lay->addWidget(makeMutedLabel("输出协议与黑板槽", th, body));
             auto* oc = new QComboBox(body);
             oc->addItem("纯净文本", "text");
             oc->addItem("分隔符切分思考单", "delimiter");
             oc->addItem("结构化 JSON", "json");
-            oc->setCurrentIndex(curNode_.outputMode == "delimiter" ? 1 : (curNode_.outputMode == "json" ? 2 : 0));
+            oc->addItem("分隔符 + JSON (delimiter_json)", "delimiter_json");
+            const int ocIdx = (curNode_.outputMode == "delimiter") ? 1
+                            : (curNode_.outputMode == "json" ? 2
+                            : (curNode_.outputMode == "delimiter_json" ? 3 : 0));
+            oc->setCurrentIndex(ocIdx);
             connect(oc, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, oc, emitNode](int) {
                 curNode_.outputMode = oc->currentData().toString();
                 emitNode();
@@ -556,12 +560,18 @@ void InspectorPanel::buildNodeView() {
             });
             lay->addWidget(oc);
 
-            if (curNode_.outputMode == "delimiter") {
+            auto* ovEd = new QLineEdit(curNode_.outputVar, body);
+            ovEd->setPlaceholderText("写入黑板变量名 vars.<name>（可选，防下游覆写）");
+            connect(ovEd, &QLineEdit::textEdited, this, [this, emitNode](const QString& t) { curNode_.outputVar = t.trimmed(); emitNode(); });
+            lay->addWidget(ovEd);
+
+            if (curNode_.outputMode == "delimiter" || curNode_.outputMode == "delimiter_json") {
                 auto* de = new QLineEdit(curNode_.outputDelimiter, body);
                 de->setPlaceholderText("===交付===");
                 connect(de, &QLineEdit::textEdited, this, [this, emitNode](const QString& t) { curNode_.outputDelimiter = t; emitNode(); });
                 lay->addWidget(de);
-            } else if (curNode_.outputMode == "json") {
+            }
+            if (curNode_.outputMode == "json" || curNode_.outputMode == "delimiter_json") {
                 for (size_t i = 0; i < curNode_.jsonFields.size(); ++i) {
                     const auto& jf = curNode_.jsonFields[i];
                     auto* row = new QHBoxLayout();
@@ -584,6 +594,38 @@ void InspectorPanel::buildNodeView() {
                 auto* af = new QPushButton("+ 添加 JSON 字段", body);
                 connect(af, &QPushButton::clicked, this, [this, emitNode]() { curNode_.jsonFields.push_back({"field", "string", "说明"}); emitNode(); rebuildUi(); });
                 lay->addWidget(af);
+            }
+
+            // Optional Autonomous Tool Calling & Plugin Binding (ExecutionEngine v2)
+            lay->addWidget(makeMutedLabel("插件与自主工具调用", th, body));
+            lay->addWidget(makeMonoToggleRow("启用工具调用 (Tool-Loop)", "按白名单/插件自主调用工具", curNode_.enableTools, th,
+                [this, emitNode](bool v) {
+                    curNode_.enableTools = v;
+                    if (v && curNode_.toolScopeMode == "none") curNode_.toolScopeMode = "plugin";
+                    if (v && curNode_.maxTokens < 8192) curNode_.maxTokens = 8192;
+                    emitNode();
+                    rebuildUi();
+                }, body));
+            if (curNode_.enableTools) {
+                auto* sc = new QComboBox(body);
+                sc->addItem("按挂载插件范围 (plugin)", "plugin");
+                sc->addItem("精细工具白名单 (whitelist)", "whitelist");
+                sc->addItem("按需自查全部启用工具 (on_demand_all)", "on_demand_all");
+                sc->setCurrentIndex(curNode_.toolScopeMode == "whitelist" ? 1 : (curNode_.toolScopeMode == "on_demand_all" ? 2 : 0));
+                connect(sc, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, sc, emitNode](int) {
+                    curNode_.toolScopeMode = sc->currentData().toString();
+                    emitNode();
+                });
+                lay->addWidget(sc);
+                auto* plgEd = new QLineEdit(curNode_.allowedPlugins.join(", "), body);
+                plgEd->setPlaceholderText("允许挂载的插件 slug（逗号分隔，如 moshu-novel-studio）");
+                connect(plgEd, &QLineEdit::textEdited, this, [this, emitNode](const QString& t) {
+                    curNode_.allowedPlugins = t.split(QRegularExpression("[,，\\s]+"), Qt::SkipEmptyParts);
+                    emitNode();
+                });
+                lay->addWidget(plgEd);
+                lay->addWidget(makeMonoToggleRow("仅限只读工具 (readOnlyToolsOnly)", "红队节点强烈建议开启", curNode_.readOnlyToolsOnly, th,
+                    [this, emitNode](bool v) { curNode_.readOnlyToolsOnly = v; emitNode(); }, body));
             }
         }
 
@@ -626,6 +668,7 @@ void InspectorPanel::buildNodeView() {
             lay->addWidget(lm);
             if (curNode_.loopMode == "list") {
                 auto* ip = new QLineEdit(curNode_.itemsPath, body);
+                ip->setPlaceholderText("如 vars.scene_plan.items");
                 connect(ip, &QLineEdit::textEdited, this, [this, emitNode](const QString& t) { curNode_.itemsPath = t; emitNode(); });
                 lay->addWidget(ip);
             } else {
@@ -633,6 +676,10 @@ void InspectorPanel::buildNodeView() {
                 connect(sp, QOverload<int>::of(&QSpinBox::valueChanged), this, [this, emitNode](int v) { curNode_.loopCount = v; emitNode(); });
                 lay->addWidget(sp);
             }
+            auto* lov = new QLineEdit(curNode_.outputVar, body);
+            lov->setPlaceholderText("拼合结果写入 vars.<name>（如 chapter_draft）");
+            connect(lov, &QLineEdit::textEdited, this, [this, emitNode](const QString& t) { curNode_.outputVar = t.trimmed(); emitNode(); });
+            lay->addWidget(lov);
         }
 
         if (curNode_.type == NodeType::Tool) {
@@ -641,11 +688,71 @@ void InspectorPanel::buildNodeView() {
             tm->addItem("0-Token 规则校验", "python_check");
             tm->addItem("HTTP 请求", "http_request");
             tm->addItem("文本组装", "text_transform");
-            tm->setCurrentIndex(curNode_.toolMode == "http_request" ? 1 : (curNode_.toolMode == "text_transform" ? 2 : 0));
+            tm->addItem("MCP / 插件工具 (0-Token直调)", "mcp_tool");
+            tm->addItem("工具库内置/自定义工具", "library_tool");
+            const int tmIdx = (curNode_.toolMode == "http_request") ? 1
+                            : (curNode_.toolMode == "text_transform" ? 2
+                            : (curNode_.toolMode == "mcp_tool" ? 3
+                            : (curNode_.toolMode == "library_tool" ? 4 : 0)));
+            tm->setCurrentIndex(tmIdx);
             connect(tm, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, tm, emitNode](int) { curNode_.toolMode = tm->currentData().toString(); emitNode(); rebuildUi(); });
             lay->addWidget(tm);
 
-            if (curNode_.toolMode == "http_request") {
+            auto* tov = new QLineEdit(curNode_.outputVar, body);
+            tov->setPlaceholderText("结果写入黑板 vars.<name>（不覆写正文）");
+            connect(tov, &QLineEdit::textEdited, this, [this, emitNode](const QString& t) { curNode_.outputVar = t.trimmed(); emitNode(); });
+            lay->addWidget(tov);
+
+            if (curNode_.toolMode == "mcp_tool" || curNode_.toolMode == "library_tool") {
+                if (curNode_.toolMode == "mcp_tool") {
+                    auto* pSlugEd = new QLineEdit(curNode_.targetToolRef.pluginSlug, body);
+                    pSlugEd->setPlaceholderText("插件 slug（如 moshu-novel-studio，独立MCP留空）");
+                    connect(pSlugEd, &QLineEdit::textEdited, this, [this, emitNode](const QString& t) {
+                        curNode_.targetToolRef.kind = "mcp";
+                        curNode_.targetToolRef.pluginSlug = t.trimmed();
+                        emitNode();
+                    });
+                    lay->addWidget(pSlugEd);
+
+                    auto* sKeyEd = new QLineEdit(curNode_.targetToolRef.serverKey, body);
+                    sKeyEd->setPlaceholderText("MCP 服务键名（如 moshu-kb）");
+                    connect(sKeyEd, &QLineEdit::textEdited, this, [this, emitNode](const QString& t) {
+                        curNode_.targetToolRef.kind = "mcp";
+                        curNode_.targetToolRef.serverKey = t.trimmed();
+                        emitNode();
+                    });
+                    lay->addWidget(sKeyEd);
+                }
+                auto* tnEd = new QLineEdit(!curNode_.targetToolRef.toolName.isEmpty() ? curNode_.targetToolRef.toolName : curNode_.targetToolName, body);
+                tnEd->setPlaceholderText("工具名（如 pack_chapter_context / read_file）");
+                connect(tnEd, &QLineEdit::textEdited, this, [this, emitNode](const QString& t) {
+                    curNode_.targetToolRef.kind = (curNode_.toolMode == "mcp_tool") ? "mcp" : "builtin";
+                    curNode_.targetToolRef.toolName = t.trimmed();
+                    curNode_.targetToolName = t.trimmed();
+                    emitNode();
+                });
+                lay->addWidget(tnEd);
+
+                lay->addWidget(makeMutedLabel("JSON AST 参数绑定模板（支持 {{str:...}} / {{int:...}} / {{json:...}}）", th, body));
+                auto* argEd = new QPlainTextEdit(curNode_.toolArgsTemplate, body);
+                argEd->setFixedHeight(86);
+                argEd->setPlaceholderText("{\"book_id\": \"{{str:input.book_id}}\", \"chapter_no\": \"{{int:input.chapter_no}}\"}");
+                connect(argEd, &QPlainTextEdit::textChanged, this, [this, argEd, emitNode]() {
+                    curNode_.toolArgsTemplate = argEd->toPlainText();
+                    emitNode();
+                });
+                lay->addWidget(argEd);
+
+                auto* ob = new QComboBox(body);
+                ob->addItem("写入 vars 且保留上游正文 (推荐)", "attach_var_preserve_deliverable");
+                ob->addItem("用工具输出替换主交付文本", "replace_deliverable");
+                ob->setCurrentIndex(curNode_.outputBinding == "replace_deliverable" ? 1 : 0);
+                connect(ob, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, ob, emitNode](int) {
+                    curNode_.outputBinding = ob->currentData().toString();
+                    emitNode();
+                });
+                lay->addWidget(ob);
+            } else if (curNode_.toolMode == "http_request") {
                 auto* mc = new QComboBox(body); mc->addItems({"GET", "POST", "PUT", "DELETE"}); mc->setCurrentText(curNode_.httpMethod);
                 connect(mc, &QComboBox::currentTextChanged, this, [this, emitNode](const QString& t) { curNode_.httpMethod = t; emitNode(); });
                 lay->addWidget(mc);
@@ -675,10 +782,15 @@ void InspectorPanel::buildNodeView() {
         }
 
         if (curNode_.type == NodeType::HumanGate) {
-            lay->addWidget(makeMutedLabel("审批提示", th, body));
+            lay->addWidget(makeMutedLabel("审批提示与回写槽", th, body));
             auto* gp = new QPlainTextEdit(curNode_.gatePrompt, body); gp->setFixedHeight(68);
             connect(gp, &QPlainTextEdit::textChanged, this, [this, gp, emitNode]() { curNode_.gatePrompt = gp->toPlainText(); emitNode(); });
             lay->addWidget(gp);
+            auto* hov = new QLineEdit(curNode_.outputVar, body);
+            hov->setPlaceholderText("人工编辑同步回写 vars.<name>（可选）");
+            connect(hov, &QLineEdit::textEdited, this, [this, emitNode](const QString& t) { curNode_.outputVar = t.trimmed(); emitNode(); });
+            lay->addWidget(hov);
+            lay->addWidget(makeMonoToggleRow("编辑结果校验为 JSON", "", curNode_.outputExpectJson, th, [this, emitNode](bool v) { curNode_.outputExpectJson = v; emitNode(); }, body));
             lay->addWidget(makeMonoToggleRow("沙盒自动放行", "", curNode_.sandboxAutoApprove, th, [this, emitNode](bool v) { curNode_.sandboxAutoApprove = v; emitNode(); }, body));
         }
     }

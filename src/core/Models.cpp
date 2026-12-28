@@ -225,6 +225,45 @@ ConditionRule ConditionRule::fromJson(const QJsonObject& obj) {
     return r;
 }
 
+QJsonObject StartInputField::toJson() const {
+    return {
+        {"name", name},
+        {"label", label},
+        {"type", type},
+        {"default_value", defaultValue},
+        {"required", required}
+    };
+}
+
+StartInputField StartInputField::fromJson(const QJsonObject& obj) {
+    StartInputField f;
+    f.name = obj.value("name").toString().trimmed();
+    f.label = obj.value("label").toString(f.name);
+    f.type = obj.value("type").toString("string").trimmed().toLower();
+    if (f.type != "integer" && f.type != "number" && f.type != "boolean") f.type = "string";
+    f.defaultValue = obj.value("default_value").toString(obj.value("default").toString());
+    f.required = obj.value("required").toBool(false);
+    return f;
+}
+
+QJsonObject ToolRef::toJson() const {
+    return {
+        {"kind", kind},
+        {"plugin_slug", pluginSlug},
+        {"server_key", serverKey},
+        {"tool_name", toolName}
+    };
+}
+
+ToolRef ToolRef::fromJson(const QJsonObject& obj) {
+    ToolRef r;
+    r.kind = obj.value("kind").toString().trimmed().toLower();
+    r.pluginSlug = obj.value("plugin_slug").toString(obj.value("pluginSlug").toString()).trimmed();
+    r.serverKey = obj.value("server_key").toString(obj.value("serverKey").toString()).trimmed();
+    r.toolName = obj.value("tool_name").toString(obj.value("toolName").toString()).trimmed();
+    return r;
+}
+
 QJsonObject WireFirewall::toJson() const {
     return {
         {"label", label},
@@ -258,6 +297,12 @@ QJsonObject NodeSpec::toJson() const {
     for (const auto& f : jsonFields) jfArr.append(f.toJson());
     QJsonArray rArr;
     for (const auto& r : rules) rArr.append(r.toJson());
+    QJsonArray inFieldsArr;
+    for (const auto& f : inputFields) inFieldsArr.append(f.toJson());
+    QJsonArray allowedPluginsArr;
+    for (const auto& p : allowedPlugins) allowedPluginsArr.append(p);
+    QJsonArray allowedToolsArr;
+    for (const auto& t : allowedTools) allowedToolsArr.append(t.toJson());
 
     return {
         {"id", id},
@@ -268,6 +313,8 @@ QJsonObject NodeSpec::toJson() const {
         {"agent_slug", agentSlug},
         {"description", description},
         {"default_input", defaultInput},
+        {"input_fields", inFieldsArr},
+        {"output_var", outputVar},
         {"prompt_mode", promptMode},
         {"raw_prompt", rawPrompt},
         {"blocks", blkArr},
@@ -276,6 +323,12 @@ QJsonObject NodeSpec::toJson() const {
         {"output_delimiter", outputDelimiter},
         {"json_fields", jfArr},
         {"user_prompt_template", userPromptTemplate},
+        {"enable_tools", enableTools},
+        {"tool_scope_mode", toolScopeMode},
+        {"allowed_plugins", allowedPluginsArr},
+        {"allowed_tools", allowedToolsArr},
+        {"max_tool_rounds", maxToolRounds},
+        {"read_only_tools_only", readOnlyToolsOnly},
         {"provider_id", providerId},
         {"model_override", modelOverride},
         {"temperature", temperature},
@@ -289,6 +342,7 @@ QJsonObject NodeSpec::toJson() const {
         {"loop_count", loopCount},
         {"items_path", itemsPath},
         {"max_iterations", maxIterations},
+        {"loop_join_separator", loopJoinSeparator},
         {"tool_mode", toolMode},
         {"min_chars", minChars},
         {"max_chars", maxChars},
@@ -298,8 +352,17 @@ QJsonObject NodeSpec::toJson() const {
         {"http_url", httpUrl},
         {"http_body", httpBody},
         {"transform_template", transformTemplate},
+        {"target_tool_ref", targetToolRef.toJson()},
+        {"target_tool_name", targetToolName},
+        {"tool_args_template", toolArgsTemplate},
+        {"tool_timeout_ms", toolTimeoutMs},
+        {"on_tool_error", onToolError},
+        {"output_binding", outputBinding},
+        {"result_check", resultCheck},
+        {"success_path", successPath},
         {"gate_prompt", gatePrompt},
-        {"sandbox_auto_approve", sandboxAutoApprove}
+        {"sandbox_auto_approve", sandboxAutoApprove},
+        {"output_expect_json", outputExpectJson}
     };
 }
 
@@ -312,6 +375,10 @@ NodeSpec NodeSpec::fromJson(const QJsonObject& obj) {
     n.agentSlug = obj.value("agent_slug").toString();
     n.description = obj.value("description").toString();
     n.defaultInput = obj.value("default_input").toString();
+    for (const auto& v : obj.value("input_fields").toArray()) {
+        if (v.isObject()) n.inputFields.push_back(StartInputField::fromJson(v.toObject()));
+    }
+    n.outputVar = obj.value("output_var").toString().trimmed();
     n.promptMode = obj.value("prompt_mode").toString("blocks");
     n.rawPrompt = obj.value("raw_prompt").toString();
     for (const auto& v : obj.value("blocks").toArray()) {
@@ -324,10 +391,31 @@ NodeSpec NodeSpec::fromJson(const QJsonObject& obj) {
         n.jsonFields.push_back(JsonFieldSpec::fromJson(v.toObject()));
     }
     n.userPromptTemplate = obj.value("user_prompt_template").toString();
+    n.enableTools = obj.value("enable_tools").toBool(false);
+    n.toolScopeMode = obj.value("tool_scope_mode").toString("none");
+    for (const auto& v : obj.value("allowed_plugins").toArray()) {
+        const QString ps = v.toString().trimmed();
+        if (!ps.isEmpty()) n.allowedPlugins << ps;
+    }
+    for (const auto& v : obj.value("allowed_tools").toArray()) {
+        if (v.isObject()) {
+            ToolRef tr = ToolRef::fromJson(v.toObject());
+            if (!tr.isEmpty()) n.allowedTools.push_back(std::move(tr));
+        } else if (v.isString() && !v.toString().trimmed().isEmpty()) {
+            ToolRef tr;
+            tr.toolName = v.toString().trimmed();
+            tr.kind = tr.toolName.startsWith("mcp__") ? "mcp" : "builtin";
+            n.allowedTools.push_back(std::move(tr));
+        }
+    }
+    n.maxToolRounds = qBound(1, obj.value("max_tool_rounds").toInt(8), 30);
+    n.readOnlyToolsOnly = obj.contains("read_only_tools_only")
+                              ? obj.value("read_only_tools_only").toBool(false)
+                              : (n.type == NodeType::Critic);
     n.providerId = obj.value("provider_id").toString();
     n.modelOverride = obj.value("model_override").toString();
     n.temperature = obj.value("temperature").toDouble(0.7);
-    n.maxTokens = obj.value("max_tokens").toInt(2048);
+    n.maxTokens = obj.value("max_tokens").toInt(n.enableTools ? 8192 : 2048);
     n.orchestratorMode = obj.value("orchestrator_mode").toString("rule");
     n.maxRetries = obj.value("max_retries").toInt(3);
     n.sandboxRejectRounds = obj.value("sandbox_reject_rounds").toInt(1);
@@ -339,6 +427,9 @@ NodeSpec NodeSpec::fromJson(const QJsonObject& obj) {
     n.loopCount = obj.value("loop_count").toInt(3);
     n.itemsPath = obj.value("items_path").toString("prev.json.items");
     n.maxIterations = obj.value("max_iterations").toInt(10);
+    n.loopJoinSeparator = obj.contains("loop_join_separator")
+                              ? obj.value("loop_join_separator").toString("\n\n")
+                              : QString("\n\n");
     n.toolMode = obj.value("tool_mode").toString("python_check");
     n.minChars = obj.value("min_chars").toInt(0);
     n.maxChars = obj.value("max_chars").toInt(5000);
@@ -348,8 +439,19 @@ NodeSpec NodeSpec::fromJson(const QJsonObject& obj) {
     n.httpUrl = obj.value("http_url").toString();
     n.httpBody = obj.value("http_body").toString("{\"text\": \"{{prev.deliverable}}\"}");
     n.transformTemplate = obj.value("transform_template").toString("{{prev.deliverable}}");
+    if (obj.value("target_tool_ref").isObject()) {
+        n.targetToolRef = ToolRef::fromJson(obj.value("target_tool_ref").toObject());
+    }
+    n.targetToolName = obj.value("target_tool_name").toString().trimmed();
+    n.toolArgsTemplate = obj.value("tool_args_template").toString("{}");
+    n.toolTimeoutMs = qBound(3000, obj.value("tool_timeout_ms").toInt(60000), 180000);
+    n.onToolError = obj.value("on_tool_error").toString("route_fail");
+    n.outputBinding = obj.value("output_binding").toString("attach_var_preserve_deliverable");
+    n.resultCheck = obj.value("result_check").toString("auto_semantic");
+    n.successPath = obj.value("success_path").toString().trimmed();
     n.gatePrompt = obj.value("gate_prompt").toString("请审阅当前阶段产出，决定放行继续还是附意见打回：");
     n.sandboxAutoApprove = obj.value("sandbox_auto_approve").toBool(false);
+    n.outputExpectJson = obj.value("output_expect_json").toBool(false);
     return n;
 }
 
@@ -461,6 +563,7 @@ NodeSpec createDefaultNode(NodeType type, const QPointF& pos) {
         case NodeType::Critic:
             n.agentSlug = QString("red-team-%1").arg(num);
             n.zeroHistory = true;
+            n.readOnlyToolsOnly = true;
             n.outputMode = "json";
             n.temperature = 0.3;
             n.sandboxRejectRounds = 1;

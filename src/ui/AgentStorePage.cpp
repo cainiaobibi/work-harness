@@ -6,6 +6,7 @@
 #include <QCoreApplication>
 #include <QDialog>
 #include <QDir>
+#include <QRadialGradient>
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
@@ -638,6 +639,118 @@ private:
     QVBoxLayout* cardLay_ = nullptr;
 };
 
+// ==================== Pure 1:1 Codex Desktop 2-Column Helpers ====================
+namespace {
+
+class CodexAgentRow : public QFrame {
+public:
+    CodexAgentRow(const ThemePalette& theme, std::function<void()> onClick, QWidget* parent = nullptr)
+        : QFrame(parent), theme_(theme), onClick_(std::move(onClick)) {
+        if (onClick_) setCursor(Qt::PointingHandCursor);
+        setAttribute(Qt::WA_Hover, true);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        setFixedHeight(60);
+    }
+
+protected:
+    void enterEvent(QEnterEvent* e) override { hovered_ = true; update(); QFrame::enterEvent(e); }
+    void leaveEvent(QEvent* e) override { hovered_ = false; update(); QFrame::leaveEvent(e); }
+    void mouseReleaseEvent(QMouseEvent* e) override {
+        if (e->button() == Qt::LeftButton && rect().contains(e->pos()) && onClick_) {
+            QWidget* child = childAt(e->pos());
+            bool hitCtrl = false;
+            for (QWidget* w = child; w && w != this; w = w->parentWidget()) {
+                if (qobject_cast<QAbstractButton*>(w)) { hitCtrl = true; break; }
+            }
+            if (!hitCtrl) onClick_();
+        }
+        QFrame::mouseReleaseEvent(e);
+    }
+    void paintEvent(QPaintEvent*) override {
+        if (!hovered_) return;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        p.setBrush(theme_.dark ? QColor(255, 255, 255, 11) : QColor(15, 23, 42, 9));
+        p.drawRoundedRect(QRectF(rect()), 11.0, 11.0);
+    }
+
+private:
+    ThemePalette theme_;
+    bool hovered_ = false;
+    std::function<void()> onClick_;
+};
+
+class CodexAgentGlossyIcon : public QWidget {
+public:
+    CodexAgentGlossyIcon(bool isBuiltIn, bool fromPlugin, bool multiNode, QWidget* parent = nullptr)
+        : QWidget(parent), isBuiltIn_(isBuiltIn), fromPlugin_(fromPlugin), multiNode_(multiNode) {
+        setFixedSize(38, 38);
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF r(0.5, 0.5, width() - 1.0, height() - 1.0);
+        QPainterPath clip;
+        clip.addRoundedRect(r, 10.0, 10.0);
+        p.save();
+        p.setClipPath(clip);
+
+        QColor c0, c1, glow;
+        IconId icon = IconId::Bot;
+        if (isBuiltIn_) {
+            c0 = QColor("#3B82F6"); c1 = QColor("#1D4ED8"); glow = QColor("#93C5FD");
+            icon = IconId::Sparkles;
+        } else if (fromPlugin_) {
+            c0 = QColor("#6366F1"); c1 = QColor("#4338CA"); glow = QColor("#C4B5FD");
+            icon = IconId::Layers;
+        } else if (multiNode_) {
+            c0 = QColor("#10B981"); c1 = QColor("#047857"); glow = QColor("#6EE7B7");
+            icon = IconId::Layers;
+        } else {
+            c0 = QColor("#52525B"); c1 = QColor("#27272A"); glow = QColor("#A1A1AA");
+            icon = IconId::Bot;
+        }
+
+        QLinearGradient bg(r.topLeft(), r.bottomRight());
+        bg.setColorAt(0.0, c0);
+        bg.setColorAt(1.0, c1);
+        p.fillRect(r, bg);
+
+        QRadialGradient bloom(r.left() + r.width() * 0.25, r.top() + r.height() * 0.18, r.width() * 0.78);
+        glow.setAlpha(115);
+        bloom.setColorAt(0.0, glow);
+        glow.setAlpha(0);
+        bloom.setColorAt(1.0, glow);
+        p.fillRect(r, bloom);
+
+        paintVectorIcon(&p, icon, QRectF(9.5, 9.5, 19.0, 19.0), QColor("#FFFFFF"), 1.75);
+        p.restore();
+
+        p.setPen(QPen(QColor(255, 255, 255, 38), 1.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(clip);
+    }
+
+private:
+    bool isBuiltIn_ = false;
+    bool fromPlugin_ = false;
+    bool multiNode_ = false;
+};
+
+QWidget* makeAgentGridSpacer(QWidget* parent) {
+    auto* sp = new QWidget(parent);
+    sp->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    sp->setFixedHeight(60);
+    sp->setStyleSheet("background: transparent;");
+    return sp;
+}
+
+} // namespace
+
 // ==================== AgentStorePage Implementation ====================
 AgentStorePage::AgentStorePage(Storage* storage, const QString& dataDir, QWidget* parent)
     : QWidget(parent), storage_(storage), dataDir_(dataDir) {
@@ -651,88 +764,83 @@ AgentStorePage::AgentStorePage(Storage* storage, const QString& dataDir, QWidget
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
 
-    // 1. Sticky Top Minimalist Header Bar (Explicit 商城 vs 个人 Separation!)
-    headerBar_ = new QWidget(this);
-    headerBar_->setObjectName("storeHeaderBar");
-    headerBar_->setAttribute(Qt::WA_StyledBackground, true);
-    auto* topRow = new QHBoxLayout(headerBar_);
-    topRow->setContentsMargins(24, 11, 24, 11);
-    topRow->setSpacing(16);
-
-    auto* tabRow = new QHBoxLayout();
-    tabRow->setContentsMargins(0, 0, 0, 0);
-    tabRow->setSpacing(20);
-    tabStoreBtn_ = new QPushButton("智能体商城", headerBar_);
-    tabPersonalBtn_ = new QPushButton("个人智能体", headerBar_);
-    for (auto* tb : {tabStoreBtn_, tabPersonalBtn_}) {
-        tb->setCursor(Qt::PointingHandCursor);
-        tb->setFixedHeight(32);
-        tabRow->addWidget(tb);
-    }
-    connect(tabStoreBtn_, &QPushButton::clicked, this, [this]() {
-        activeTab_ = StoreTab::CommercialStore;
-        rebuildTopTabs();
-        rebuildMainContent();
-    });
-    connect(tabPersonalBtn_, &QPushButton::clicked, this, [this]() {
-        activeTab_ = StoreTab::PersonalLibrary;
-        rebuildTopTabs();
-        rebuildMainContent();
-    });
-    topRow->addLayout(tabRow);
-    topRow->addStretch(1);
-
-    searchEd_ = new QLineEdit(headerBar_);
-    searchEd_->setFixedHeight(34);
-    searchEd_->setMinimumWidth(220);
-    searchEd_->setMaximumWidth(340);
-    searchEd_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    searchEd_->setPlaceholderText("搜索真实智能体名称、节点或简介…");
-    searchEd_->setClearButtonEnabled(true);
-    searchIconAct_ = searchEd_->addAction(makeSearchIcon(theme_.inkMuted, 14), QLineEdit::LeadingPosition);
-    connect(searchEd_, &QLineEdit::textChanged, this, [this]() { rebuildMainContent(); });
-    topRow->addWidget(searchEd_, 2);
-    topRow->addStretch(1);
-
-    backBtn_ = new QPushButton("返回对话", headerBar_);
-    backBtn_->setFixedHeight(32);
-    backBtn_->setCursor(Qt::PointingHandCursor);
-    connect(backBtn_, &QPushButton::clicked, this, &AgentStorePage::backToChatRequested);
-    topRow->addWidget(backBtn_);
-
-    createBtn_ = new QPushButton("  新建智能体", headerBar_);
-    createBtn_->setFixedHeight(32);
-    createBtn_->setCursor(Qt::PointingHandCursor);
-    connect(createBtn_, &QPushButton::clicked, this, [this]() { showCreatePersonalMenu(createBtn_); });
-    topRow->addWidget(createBtn_);
-
-    root->addWidget(headerBar_);
-
-    // 2. Scrollable Boutique Gallery
     scrollArea_ = new QScrollArea(this);
     scrollArea_->setWidgetResizable(true);
     scrollArea_->setFrameShape(QFrame::NoFrame);
     scrollArea_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 
     pageHost_ = new QWidget(scrollArea_);
+    pageHost_->setObjectName("agentStoreScrollHost");
     auto* phl = new QHBoxLayout(pageHost_);
-    phl->setContentsMargins(24, 20, 24, 42);
+    phl->setContentsMargins(32, 34, 32, 52);
     phl->setSpacing(0);
     phl->addStretch(1);
 
+    // Pure Codex Desktop centered 740px editorial column (identical to PluginsPage & ToolLibraryPage!)
     centerWrap_ = new QWidget(pageHost_);
-    centerWrap_->setMaximumWidth(1160);
+    centerWrap_->setMaximumWidth(740);
     centerWrap_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    contentLay_ = new QVBoxLayout(centerWrap_);
+    centerWrap_->setStyleSheet("background: transparent;");
+
+    auto* colLay = new QVBoxLayout(centerWrap_);
+    colLay->setContentsMargins(0, 0, 0, 0);
+    colLay->setSpacing(0);
+
+    // 1. Centered Codex Editorial Title
+    titleLbl_ = new QLabel("智能体库", centerWrap_);
+    titleLbl_->setAlignment(Qt::AlignCenter);
+    colLay->addWidget(titleLbl_);
+    colLay->addSpacing(24);
+
+    // 2. Single-Row Search Bar + Scope Dropdown + Filter Dropdown + Compact '+' Button
+    auto* barRow = new QHBoxLayout();
+    barRow->setContentsMargins(0, 0, 0, 0);
+    barRow->setSpacing(8);
+
+    searchEd_ = new QLineEdit(centerWrap_);
+    searchEd_->setFixedHeight(36);
+    searchEd_->setPlaceholderText("搜索智能体");
+    searchEd_->setClearButtonEnabled(true);
+    searchIconAct_ = searchEd_->addAction(makeSearchIcon(theme_.inkMuted, 13), QLineEdit::LeadingPosition);
+    connect(searchEd_, &QLineEdit::textChanged, this, [this]() { rebuildMainContent(); });
+    barRow->addWidget(searchEd_, 1);
+
+    scopeDropBtn_ = new QPushButton("个人智能体 ⌄", centerWrap_);
+    scopeDropBtn_->setFixedHeight(36);
+    scopeDropBtn_->setCursor(Qt::PointingHandCursor);
+    connect(scopeDropBtn_, &QPushButton::clicked, this, [this]() { showScopeMenu(scopeDropBtn_); });
+    barRow->addWidget(scopeDropBtn_);
+
+    filterDropBtn_ = new QPushButton("全部 ⌄", centerWrap_);
+    filterDropBtn_->setFixedHeight(36);
+    filterDropBtn_->setCursor(Qt::PointingHandCursor);
+    connect(filterDropBtn_, &QPushButton::clicked, this, [this]() { showFilterMenu(filterDropBtn_); });
+    barRow->addWidget(filterDropBtn_);
+
+    createBtn_ = new QPushButton(centerWrap_);
+    createBtn_->setFixedSize(36, 36);
+    createBtn_->setCursor(Qt::PointingHandCursor);
+    createBtn_->setToolTip("新建或导入智能体");
+    connect(createBtn_, &QPushButton::clicked, this, [this]() { showCreatePersonalMenu(createBtn_); });
+    barRow->addWidget(createBtn_);
+
+    colLay->addLayout(barRow);
+    colLay->addSpacing(26);
+
+    // 3. Strict 50%/50% 2-Column Directory Sections
+    bodyHost_ = new QWidget(centerWrap_);
+    bodyHost_->setStyleSheet("background: transparent;");
+    contentLay_ = new QVBoxLayout(bodyHost_);
     contentLay_->setContentsMargins(0, 0, 0, 0);
-    contentLay_->setSpacing(18);
+    contentLay_->setSpacing(26);
+    colLay->addWidget(bodyHost_);
+    colLay->addStretch(1);
 
     phl->addWidget(centerWrap_, 100);
     phl->addStretch(1);
     scrollArea_->setWidget(pageHost_);
     root->addWidget(scrollArea_, 1);
 
-    // 3. Centered Detail Modal Overlay
     detailOverlay_ = new StoreDetailModalOverlay([this]() { closeDetailModal(); }, this);
     detailOverlay_->setVisible(false);
 
@@ -748,17 +856,13 @@ void AgentStorePage::setTheme(const ThemePalette& theme) {
     applyThemeStyles();
     rebuildTopTabs();
     rebuildMainContent();
-    if (detailOverlay_ && detailOverlay_->isVisible()) {
-        openDetailModal(activeDetail_);
-    }
+    if (detailOverlay_ && detailOverlay_->isVisible()) openDetailModal(activeDetail_);
 }
 
 void AgentStorePage::refreshStore(const QString& activeThreadWorkflowId) {
     activeThreadWorkflowId_ = activeThreadWorkflowId;
     personalAgents_.clear();
-    if (storage_) {
-        personalAgents_ = storage_->listWorkflows();
-    }
+    if (storage_) personalAgents_ = storage_->listWorkflows();
     storeCatalog_ = marketplaceExperts();
     loadAcquiredStoreIds();
     refreshRealUsageStats();
@@ -769,8 +873,8 @@ void AgentStorePage::refreshStore(const QString& activeThreadWorkflowId) {
 void AgentStorePage::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
     positionDetailModal();
-    const int avail = width() - 56;
-    const int cols = (avail >= 960) ? 4 : ((avail >= 690) ? 3 : ((avail >= 450) ? 2 : 1));
+    const int avail = qMin(width() - 64, 740);
+    const int cols = (avail < 540) ? 1 : 2;
     if (cols != lastGridCols_) {
         lastGridCols_ = cols;
         rebuildMainContent();
@@ -790,26 +894,24 @@ void AgentStorePage::positionDetailModal() {
     if (!detailOverlay_) return;
     detailOverlay_->setGeometry(rect());
     detailOverlay_->layoutModalGeometry();
-    if (detailOverlay_->isVisible()) detailOverlay_->raise();
 }
 
 QPixmap AgentStorePage::loadStoreAsset(const QString& filename) {
     if (filename.isEmpty()) return {};
     if (assetCache_.contains(filename)) return assetCache_.value(filename);
-
     const QString appDir = QCoreApplication::applicationDirPath();
     const QStringList candidates = {
         QDir(appDir).filePath("assets/store/" + filename),
         QDir(appDir).filePath("../assets/store/" + filename),
-        QDir::current().filePath("assets/store/" + filename),
-        QDir(dataDir_).filePath("../assets/store/" + filename)
+        QDir(dataDir_).filePath("assets/store/" + filename)
     };
-    QPixmap pm;
     for (const QString& p : candidates) {
-        if (QFileInfo::exists(p) && pm.load(p)) break;
+        if (QFileInfo::exists(p)) {
+            QPixmap pm(p);
+            if (!pm.isNull()) { assetCache_.insert(filename, pm); return pm; }
+        }
     }
-    assetCache_.insert(filename, pm);
-    return pm;
+    return {};
 }
 
 void AgentStorePage::refreshRealUsageStats() {
@@ -818,23 +920,15 @@ void AgentStorePage::refreshRealUsageStats() {
     defaultAgentThreadCount_ = 0;
     defaultAgentRunCount_ = 0;
     if (!storage_) return;
-
-    const auto threads = storage_->listThreads();
-    for (const auto& t : threads) {
-        if (t.workflowId.isEmpty() || t.workflowId == "builtin_default_agent") {
-            ++defaultAgentThreadCount_;
-        } else {
-            threadCountMap_[t.workflowId] = threadCountMap_.value(t.workflowId, 0) + 1;
-        }
+    for (const auto& t : storage_->listThreads()) {
+        if (t.workflowId.isEmpty() || t.workflowId == "builtin_default_agent") ++defaultAgentThreadCount_;
+        else threadCountMap_[t.workflowId] = threadCountMap_.value(t.workflowId, 0) + 1;
     }
-    const auto runs = storage_->listRuns({}, 300);
-    for (const auto& r : runs) {
-        if (r.workflowId.isEmpty() || r.workflowId == "builtin_default_agent") {
-            ++defaultAgentRunCount_;
-        } else {
-            runCountMap_[r.workflowId] = runCountMap_.value(r.workflowId, 0) + 1;
-        }
+    for (const auto& wf : personalAgents_) {
+        const auto runs = storage_->listRuns(wf.id, 100);
+        if (!runs.empty()) runCountMap_[wf.id] = static_cast<int>(runs.size());
     }
+    defaultAgentRunCount_ = static_cast<int>(storage_->listRuns("builtin_default_agent", 100).size());
 }
 
 int AgentStorePage::threadCountFor(const QString& workflowId, bool isBuiltIn) const {
@@ -847,60 +941,107 @@ int AgentStorePage::runCountFor(const QString& workflowId, bool isBuiltIn) const
 
 void AgentStorePage::applyThemeStyles() {
     const auto& th = theme_;
-    const QString pageBg = th.dark ? "#0F1116" : "#F5F6F8";
-    const QString hdrBg  = th.dark ? "#13161D" : "#FFFFFF";
-    const QString hdrBdr = th.dark ? "#222633" : "#ECEEF2";
+    const QString bg = th.dark ? "#111113" : "#FFFFFF";
+    const QString ctrlBg = th.dark ? "#1A1A1E" : "#F4F4F6";
+    const QString ctrlBd = th.dark ? "#292930" : "#E4E6EC";
 
-    setStyleSheet(QString("#agentStorePage { background:%1; }").arg(pageBg));
-    headerBar_->setStyleSheet(QString("#storeHeaderBar { background:%1; border-bottom:1px solid %2; }").arg(hdrBg, hdrBdr));
-    scrollArea_->setStyleSheet(QString("QScrollArea { background:%1; border:none; }").arg(pageBg));
-    pageHost_->setStyleSheet(QString("background:%1;").arg(pageBg));
+    setStyleSheet(QString("#agentStorePage { background:%1; }").arg(bg));
+    scrollArea_->setStyleSheet(QString("QScrollArea { background:%1; border:none; }").arg(bg));
+    scrollArea_->viewport()->setStyleSheet(QString("background:%1;").arg(bg));
+    pageHost_->setStyleSheet(QString("#agentStoreScrollHost { background:%1; }").arg(bg));
     centerWrap_->setStyleSheet("background: transparent;");
 
-    searchEd_->setStyleSheet(QString(
-        "QLineEdit { background:%1; color:%2; border:1px solid %3; border-radius:17px; padding:0 12px 0 6px; font-size:12.5px; }"
-        "QLineEdit:focus { background:%4; border-color:%5; }"
-    ).arg(th.dark ? QString("#1B1E28") : QString("#F2F3F5"),
-          th.inkPrimary.name(),
-          th.dark ? QString("#272B38") : QString("#E8EBF0"),
-          th.dark ? QString("#1E222E") : QString("#FFFFFF"),
-          th.borderStrong.name()));
-    if (searchIconAct_) searchIconAct_->setIcon(makeSearchIcon(th.inkMuted, 14));
+    if (titleLbl_) titleLbl_->setStyleSheet(QString("font-size:28px; font-weight:600; color:%1; background:transparent;").arg(th.inkPrimary.name()));
+    if (searchIconAct_) searchIconAct_->setIcon(makeSearchIcon(th.inkMuted, 13));
+    if (searchEd_) {
+        searchEd_->setStyleSheet(QString(
+            "QLineEdit { background:%1; color:%2; border:1px solid %3; border-radius:10px; padding:0 12px 0 6px; font-size:13px; }"
+            "QLineEdit:hover { border-color:%4; }"
+            "QLineEdit:focus { border-color:%5; }"
+        ).arg(ctrlBg, th.inkPrimary.name(), ctrlBd, th.borderHover.name(), th.borderStrong.name()));
+    }
 
-    backBtn_->setStyleSheet(QString(
-        "QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:9px; padding:0 12px; font-size:12px; font-weight:500; }"
-        "QPushButton:hover { background:%3; color:%4; border-color:%5; }"
-    ).arg(th.inkSecondary.name(), th.border.name(), th.surfaceHover.name(), th.inkPrimary.name(), th.borderHover.name()));
+    const QString dropQss = QString(
+        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:10px; padding:0 13px; font-size:12.5px; font-weight:500; }"
+        "QPushButton:hover { background:%4; border-color:%5; color:%6; }"
+    ).arg(ctrlBg, th.inkPrimary.name(), ctrlBd, th.surfaceHover.name(), th.borderHover.name(), th.inkPrimary.name());
 
-    createBtn_->setIcon(renderVectorIcon(IconId::Plus, th.primaryBtnFg, 13));
-    createBtn_->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:none; border-radius:9px; padding:0 14px; font-size:12px; font-weight:600; }"
-        "QPushButton:hover { background:%3; }"
-    ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name()));
-
+    if (scopeDropBtn_) scopeDropBtn_->setStyleSheet(dropQss);
+    if (filterDropBtn_) filterDropBtn_->setStyleSheet(dropQss);
+    if (createBtn_) {
+        createBtn_->setIcon(renderVectorIcon(IconId::Plus, th.inkPrimary, 15));
+        createBtn_->setStyleSheet(QString(
+            "QPushButton { background:%1; border:1px solid %2; border-radius:10px; padding:0; }"
+            "QPushButton:hover { background:%3; border-color:%4; }"
+        ).arg(ctrlBg, ctrlBd, th.surfaceHover.name(), th.borderHover.name()));
+    }
     if (detailOverlay_) detailOverlay_->setTheme(th);
 }
 
 void AgentStorePage::rebuildTopTabs() {
-    const auto& th = theme_;
-    int ownedStoreBuiltIns = 0;
-    for (const auto& ex : storeCatalog_) {
-        if (ex.isBuiltIn && isStoreItemAcquired(ex.workflow.id)) ++ownedStoreBuiltIns;
+    if (scopeDropBtn_) {
+        scopeDropBtn_->setText((activeTab_ == StoreTab::PersonalLibrary ? QString("个人智能体") : QString("官方商城")) + " ⌄");
     }
-    tabStoreBtn_->setText(QString("智能体商城 (%1)").arg(storeCatalog_.size()));
-    tabPersonalBtn_->setText(QString("个人智能体 (%1)").arg(personalAgents_.size() + ownedStoreBuiltIns));
+    if (filterDropBtn_) {
+        QString fl = "全部";
+        if (personalFilter_ == PersonalFilter::MultiNode) fl = "多节点";
+        else if (personalFilter_ == PersonalFilter::Drafts) fl = "单兵 / 草稿";
+        filterDropBtn_->setText(fl + " ⌄");
+        filterDropBtn_->setVisible(activeTab_ == StoreTab::PersonalLibrary);
+    }
+}
 
-    auto styleTab = [&](QPushButton* btn, bool active) {
-        btn->setStyleSheet(QString(
-            "QPushButton { background:transparent; color:%1; border:none; border-bottom:2px solid %2; padding:0 2px 4px 2px; font-size:13.5px; font-weight:%3; }"
-            "QPushButton:hover { color:%4; }"
-        ).arg(active ? th.inkPrimary.name() : th.inkSecondary.name(),
-              active ? th.inkPrimary.name() : QString("transparent"),
-              active ? "700" : "500",
-              th.inkPrimary.name()));
+void AgentStorePage::showScopeMenu(QWidget* anchor) {
+    CleanMenu m(theme_, this);
+    m.setMinCardWidth(164);
+    m.addSectionTitle("视图范围");
+    int ownedBuiltIn = 0;
+    for (const auto& ex : storeCatalog_) if (ex.isBuiltIn && isStoreItemAcquired(ex.workflow.id)) ++ownedBuiltIn;
+
+    QAction* a1 = m.addAction(QString("个人智能体 (%1)").arg(personalAgents_.size() + ownedBuiltIn));
+    a1->setCheckable(true);
+    a1->setChecked(activeTab_ == StoreTab::PersonalLibrary);
+    connect(a1, &QAction::triggered, this, [this]() {
+        activeTab_ = StoreTab::PersonalLibrary;
+        rebuildTopTabs();
+        rebuildMainContent();
+    });
+
+    QAction* a2 = m.addAction(QString("官方商城 (%1)").arg(storeCatalog_.size()));
+    a2->setCheckable(true);
+    a2->setChecked(activeTab_ == StoreTab::CommercialStore);
+    connect(a2, &QAction::triggered, this, [this]() {
+        activeTab_ = StoreTab::CommercialStore;
+        rebuildTopTabs();
+        rebuildMainContent();
+    });
+
+    m.addSeparator();
+    QAction* imp = m.addAction(renderVectorIcon(IconId::Folder, theme_.inkSecondary, 13), "导入智能体 JSON…");
+    connect(imp, &QAction::triggered, this, &AgentStorePage::importPersonalJsonAgent);
+    m.execAlignedBelow(anchor, true, 6);
+}
+
+void AgentStorePage::showFilterMenu(QWidget* anchor) {
+    CleanMenu m(theme_, this);
+    m.setMinCardWidth(156);
+    m.addSectionTitle("按结构筛选");
+    const std::vector<std::pair<PersonalFilter, QString>> opts = {
+        {PersonalFilter::All,       "全部"},
+        {PersonalFilter::MultiNode, "多节点协作"},
+        {PersonalFilter::Drafts,    "单兵 / 草稿"}
     };
-    styleTab(tabStoreBtn_,    activeTab_ == StoreTab::CommercialStore);
-    styleTab(tabPersonalBtn_, activeTab_ == StoreTab::PersonalLibrary);
+    for (const auto& [f, lbl] : opts) {
+        QAction* a = m.addAction(lbl);
+        a->setCheckable(true);
+        a->setChecked(personalFilter_ == f);
+        connect(a, &QAction::triggered, this, [this, f]() {
+            personalFilter_ = f;
+            rebuildTopTabs();
+            rebuildMainContent();
+        });
+    }
+    m.execAlignedBelow(anchor, true, 6);
 }
 
 void AgentStorePage::rebuildMainContent() {
@@ -913,224 +1054,12 @@ void AgentStorePage::rebuildMainContent() {
     contentLay_->addStretch(1);
 }
 
-// ==================== TAB 1: 智能体商城 (商的 — 100% Real Data Only) ====================
-QWidget* AgentStorePage::createCommercialHeroStage() {
-    const auto& th = theme_;
-    auto* stage = new QWidget(centerWrap_);
-    stage->setStyleSheet("background: transparent;");
-    auto* hl = new QHBoxLayout(stage);
-    hl->setContentsMargins(0, 0, 0, 0);
-    hl->setSpacing(14);
+QWidget* AgentStorePage::createCommercialHeroStage() { return nullptr; }
 
-    // Built-in official agent is always index 0
-    const MarketplaceExpert& defEx = storeCatalog_.front();
-    const bool defAcquired = isStoreItemAcquired(defEx.workflow.id);
-    DetailTarget defTarget;
-    defTarget.isStoreItem = true;
-    defTarget.isBuiltIn = true;
-    defTarget.workflow = defEx.workflow;
-    defTarget.sourceType = defEx.sourceType;
-    defTarget.roleType = defEx.roleType;
-    defTarget.coverAsset = defEx.coverAsset;
-    defTarget.pastelTintHex = defEx.pastelTintHex;
-    defTarget.priceCents = defEx.priceCents;
-    defTarget.isAcquired = defAcquired;
-    defTarget.threadCount = defaultAgentThreadCount_;
-    defTarget.runCount = defaultAgentRunCount_;
-    defTarget.tags = defEx.tags;
-
-    // LEFT (65%): Real Official Built-In Flagship Hero Banner (Commerce-Gated!)
-    auto* heroBanner = new FlagshipHeroBanner(
-        loadStoreAsset(defEx.coverAsset),
-        th,
-        [this, defTarget]() { openDetailModal(defTarget); },
-        stage);
-    heroBanner->setFixedHeight(216);
-
-    auto* hbLay = new QHBoxLayout(heroBanner);
-    hbLay->setContentsMargins(28, 22, 22, 22);
-    hbLay->setSpacing(0);
-
-    auto* leftCol = new QVBoxLayout();
-    leftCol->setContentsMargins(0, 0, 0, 0);
-    leftCol->setSpacing(9);
-
-    auto* eyebrow = new QLabel(QString("官方内置旗舰 · %1 · %2 节点")
-                                   .arg(formatPriceTag(defEx.priceCents))
-                                   .arg(defEx.workflow.graph.nodes.size()), heroBanner);
-    eyebrow->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-    eyebrow->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    eyebrow->setStyleSheet(QString(
-        "font-size:11px; font-weight:600; color:%1; background:%2; border:1px solid %3; border-radius:11px; padding:3px 11px;"
-    ).arg(th.dark ? QString("#BFDBFE") : QString("#1E3A5F"),
-          th.dark ? QString("rgba(255,255,255,0.10)") : QString("rgba(255,255,255,0.84)"),
-          th.dark ? QString("rgba(255,255,255,0.16)") : QString("rgba(255,255,255,0.95)")));
-    leftCol->addWidget(eyebrow);
-
-    auto* hTitle = new QLabel(defEx.workflow.name, heroBanner);
-    hTitle->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    hTitle->setStyleSheet(QString("font-size:25px; font-weight:800; color:%1; background:transparent;")
-                              .arg(th.dark ? QString("#F9FAFB") : QString("#111318")));
-    leftCol->addWidget(hTitle);
-
-    auto* hSub = new QLabel("上下文自管理 · 两阶段残差压缩 · 15 项原生工具（含联网搜索）· 热池 AI 浏览器", heroBanner);
-    hSub->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    hSub->setStyleSheet(QString("font-size:12.5px; color:%1; background:transparent;")
-                            .arg(th.dark ? QString("#B8C4D8") : QString("#475467")));
-    leftCol->addWidget(hSub);
-
-    leftCol->addStretch(1);
-
-    auto* ctaRow = new QHBoxLayout();
-    ctaRow->setContentsMargins(0, 2, 0, 0);
-    ctaRow->setSpacing(14);
-
-    if (!defAcquired) {
-        auto* buyBtn = new QPushButton(defEx.priceCents > 0
-                                           ? QString("立即购买 · %1").arg(formatPriceTag(defEx.priceCents))
-                                           : QString("免费获取并加入个人库"),
-                                       heroBanner);
-        buyBtn->setFixedHeight(35);
-        buyBtn->setCursor(Qt::PointingHandCursor);
-        buyBtn->setStyleSheet(QString(
-            "QPushButton { background:%1; color:%2; border:none; border-radius:9px; padding:0 18px; font-size:13px; font-weight:600; }"
-            "QPushButton:hover { background:%3; }"
-        ).arg(th.dark ? QString("#F3F4F6") : QString("#18191C"),
-              th.dark ? QString("#111318") : QString("#FFFFFF"),
-              th.dark ? QString("#FFFFFF") : QString("#2B2D33")));
-        connect(buyBtn, &QPushButton::clicked, this, [this, defEx]() { acquireStoreItem(defEx); });
-        ctaRow->addWidget(buyBtn);
-
-        auto* detailBtn = new QPushButton("查看商品详情  →", heroBanner);
-        detailBtn->setFixedHeight(35);
-        detailBtn->setCursor(Qt::PointingHandCursor);
-        detailBtn->setStyleSheet(QString(
-            "QPushButton { background:transparent; color:%1; border:none; padding:0 6px; font-size:12.5px; font-weight:600; }"
-            "QPushButton:hover { color:%2; }"
-        ).arg(th.dark ? QString("#D5DCED") : QString("#2D3340"),
-              th.dark ? QString("#FFFFFF") : QString("#111318")));
-        connect(detailBtn, &QPushButton::clicked, this, [this, defTarget]() { openDetailModal(defTarget); });
-        ctaRow->addWidget(detailBtn);
-    } else {
-        auto* goMineBtn = new QPushButton("前往个人库使用  →", heroBanner);
-        goMineBtn->setFixedHeight(35);
-        goMineBtn->setCursor(Qt::PointingHandCursor);
-        goMineBtn->setStyleSheet(QString(
-            "QPushButton { background:%1; color:%2; border:none; border-radius:9px; padding:0 18px; font-size:13px; font-weight:600; }"
-            "QPushButton:hover { background:%3; }"
-        ).arg(th.dark ? QString("#F3F4F6") : QString("#18191C"),
-              th.dark ? QString("#111318") : QString("#FFFFFF"),
-              th.dark ? QString("#FFFFFF") : QString("#2B2D33")));
-        connect(goMineBtn, &QPushButton::clicked, this, [this]() {
-            activeTab_ = StoreTab::PersonalLibrary;
-            rebuildTopTabs();
-            rebuildMainContent();
-        });
-        ctaRow->addWidget(goMineBtn);
-
-        auto* ownedTag = new QLabel("已加入个人库", heroBanner);
-        ownedTag->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-        ownedTag->setStyleSheet(QString("font-size:12px; font-weight:600; color:%1; background:transparent;")
-                                    .arg(th.dark ? QString("#6EE7B7") : QString("#059669")));
-        ctaRow->addWidget(ownedTag);
-    }
-    ctaRow->addStretch(1);
-    leftCol->addLayout(ctaRow);
-
-    hbLay->addLayout(leftCol, 58);
-    hbLay->addStretch(42);
-    hl->addWidget(heroBanner, 19);
-
-    // RIGHT (35%): Clean Real Usage Summary Card
-    auto* infoCard = new QFrame(stage);
-    infoCard->setObjectName("storeOverviewCard");
-    infoCard->setFixedHeight(216);
-    infoCard->setStyleSheet(QString(
-        "#storeOverviewCard { background:%1; border:1px solid %2; border-radius:18px; }"
-    ).arg(th.dark ? QString("#161820") : QString("#FFFFFF"),
-          th.dark ? QString("#252936") : QString("#E9ECF2")));
-
-    auto* icl = new QVBoxLayout(infoCard);
-    icl->setContentsMargins(18, 15, 16, 15);
-    icl->setSpacing(7);
-
-    auto* hdr = new QHBoxLayout();
-    auto* hLbl = new QLabel("我的智能体概览", infoCard);
-    hLbl->setStyleSheet(QString("font-size:14.5px; font-weight:700; color:%1; background:transparent;").arg(th.inkPrimary.name()));
-    hdr->addWidget(hLbl);
-    hdr->addStretch(1);
-    icl->addLayout(hdr);
-
-    auto addStatRow = [&](const QString& label, const QString& value, std::function<void()> onClick) {
-        auto* rw = new QuietStatRow(th, std::move(onClick), infoCard);
-        rw->setFixedHeight(34);
-        auto* rl = new QHBoxLayout(rw);
-        rl->setContentsMargins(6, 0, 6, 0);
-        auto* l1 = new QLabel(label, rw);
-        l1->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-        l1->setStyleSheet(QString("font-size:12px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
-        auto* l2 = new QLabel(value, rw);
-        l2->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-        l2->setStyleSheet(QString("font-size:12.5px; font-weight:700; color:%1; background:transparent;").arg(th.inkPrimary.name()));
-        rl->addWidget(l1);
-        rl->addStretch(1);
-        rl->addWidget(l2);
-        icl->addWidget(rw);
-    };
-
-    int ownedCount = static_cast<int>(personalAgents_.size());
-    for (const auto& ex : storeCatalog_) {
-        if (ex.isBuiltIn && isStoreItemAcquired(ex.workflow.id)) ++ownedCount;
-    }
-
-    addStatRow("商城在售商品", QString("%1 件").arg(storeCatalog_.size()), nullptr);
-    addStatRow("个人库已拥有", QString("%1 个  →").arg(ownedCount), [this]() {
-        activeTab_ = StoreTab::PersonalLibrary;
-        rebuildTopTabs();
-        rebuildMainContent();
-    });
-    addStatRow("已获取商城商品", QString("%1 件").arg(acquiredStoreIds_.size()), nullptr);
-
-    icl->addStretch(1);
-
-    auto* goPersonalBtn = new QPushButton("管理我的个人智能体  →", infoCard);
-    goPersonalBtn->setFixedHeight(31);
-    goPersonalBtn->setCursor(Qt::PointingHandCursor);
-    goPersonalBtn->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:8px; padding:0 12px; font-size:12px; font-weight:500; }"
-        "QPushButton:hover { background:%4; border-color:%5; }"
-    ).arg(th.dark ? QString("#1E212C") : QString("#F7F8FA"),
-          th.inkPrimary.name(),
-          th.dark ? QString("#2E3344") : QString("#E3E6EE"),
-          th.surfaceHover.name(),
-          th.borderHover.name()));
-    connect(goPersonalBtn, &QPushButton::clicked, this, [this]() {
-        activeTab_ = StoreTab::PersonalLibrary;
-        rebuildTopTabs();
-        rebuildMainContent();
-    });
-    icl->addWidget(goPersonalBtn);
-
-    hl->addWidget(infoCard, 10);
-    return stage;
-}
-
+// ==================== TAB: 官方商城 (Strict 50%/50% Codex 2-Column Grid) ====================
 void AgentStorePage::buildCommercialStoreView() {
     const auto& th = theme_;
     const QString q = searchEd_ ? searchEd_->text().trimmed().toLower() : QString();
-
-    if (q.isEmpty() && !storeCatalog_.empty()) {
-        contentLay_->addWidget(createCommercialHeroStage());
-    }
-
-    auto* secRow = new QHBoxLayout();
-    secRow->setContentsMargins(2, 2, 2, 0);
-    secRow->setSpacing(8);
-    auto* secTitle = new QLabel("商城精选", centerWrap_);
-    secTitle->setStyleSheet(QString("font-size:15px; font-weight:700; color:%1; background:transparent;").arg(th.inkPrimary.name()));
-    secRow->addWidget(secTitle);
-    secRow->addStretch(1);
-    contentLay_->addLayout(secRow);
 
     std::vector<const MarketplaceExpert*> items;
     for (const auto& ex : storeCatalog_) {
@@ -1141,36 +1070,52 @@ void AgentStorePage::buildCommercialStoreView() {
         items.push_back(&ex);
     }
 
+    auto* secWrap = new QWidget(bodyHost_);
+    secWrap->setStyleSheet("background: transparent;");
+    auto* vl = new QVBoxLayout(secWrap);
+    vl->setContentsMargins(0, 0, 0, 0);
+    vl->setSpacing(10);
+
+    auto* hLbl = new QLabel("官方商城", secWrap);
+    hLbl->setStyleSheet(QString("font-size:13.5px; font-weight:500; color:%1; background:transparent;").arg(th.inkPrimary.name()));
+    vl->addWidget(hLbl);
+
+    auto* hairline = new QFrame(secWrap);
+    hairline->setFixedHeight(1);
+    hairline->setStyleSheet(QString("background:%1; border:none;").arg(th.dark ? QString("#222227") : QString("#EAECEF")));
+    vl->addWidget(hairline);
+
+    if (items.empty()) {
+        auto* empty = new QLabel("商城中没有找到匹配的智能体。", secWrap);
+        empty->setStyleSheet(QString("font-size:12.5px; color:%1; padding:18px 2px; background:transparent;").arg(th.inkMuted.name()));
+        vl->addWidget(empty);
+        contentLay_->addWidget(secWrap);
+        return;
+    }
+
     const int cols = qMax(1, lastGridCols_);
-    auto* gridHost = new QWidget(centerWrap_);
+    auto* gridHost = new QWidget(secWrap);
     gridHost->setStyleSheet("background: transparent;");
     auto* grid = new QGridLayout(gridHost);
-    grid->setContentsMargins(0, 0, 0, 0);
-    grid->setHorizontalSpacing(14);
-    grid->setVerticalSpacing(14);
+    grid->setContentsMargins(0, 4, 0, 0);
+    grid->setHorizontalSpacing(24);
+    grid->setVerticalSpacing(6);
     for (int c = 0; c < cols; ++c) grid->setColumnStretch(c, 1);
 
-    size_t idx = 0;
-    for (const auto* ex : items) {
-        grid->addWidget(createStoreCard(*ex), static_cast<int>(idx) / cols, static_cast<int>(idx) % cols);
-        ++idx;
+    for (size_t i = 0; i < items.size(); ++i) {
+        grid->addWidget(createStoreCard(*items[i]), static_cast<int>(i) / cols, static_cast<int>(i) % cols);
     }
-
-    if (idx == 0) {
-        auto* empty = new QLabel("商城中没有找到匹配的智能体。", gridHost);
-        empty->setAlignment(Qt::AlignCenter);
-        empty->setStyleSheet(QString("font-size:13px; color:%1; padding:48px 0; background:transparent;").arg(th.inkSecondary.name()));
-        grid->addWidget(empty, 0, 0, 1, cols);
+    if (cols == 2 && (items.size() % 2 == 1)) {
+        grid->addWidget(makeAgentGridSpacer(gridHost), static_cast<int>(items.size()) / 2, 1);
     }
-    contentLay_->addWidget(gridHost);
+    vl->addWidget(gridHost);
+    contentLay_->addWidget(secWrap);
 }
 
 QWidget* AgentStorePage::createStoreCard(const MarketplaceExpert& ex) {
     const auto& th = theme_;
     const auto& wf = ex.workflow;
     const bool acquired = isStoreItemAcquired(wf.id);
-    const int thrCnt = threadCountFor(wf.id, ex.isBuiltIn);
-    const int runCnt = runCountFor(wf.id, ex.isBuiltIn);
 
     DetailTarget target;
     target.isStoreItem = true;
@@ -1183,198 +1128,65 @@ QWidget* AgentStorePage::createStoreCard(const MarketplaceExpert& ex) {
     target.sourceFilePath = ex.sourceFilePath;
     target.priceCents = ex.priceCents;
     target.isAcquired = acquired;
-    target.threadCount = thrCnt;
-    target.runCount = runCnt;
+    target.threadCount = threadCountFor(wf.id, ex.isBuiltIn);
+    target.runCount = runCountFor(wf.id, ex.isBuiltIn);
     target.tags = ex.tags;
 
-    auto* card = new BoutiqueCardFrame(th, false, [this, target]() { openDetailModal(target); }, centerWrap_);
-    card->setFixedHeight(258);
+    auto* rowCard = new CodexAgentRow(th, [this, target]() { openDetailModal(target); }, bodyHost_);
+    auto* row = new QHBoxLayout(rowCard);
+    row->setContentsMargins(8, 10, 10, 10);
+    row->setSpacing(12);
 
-    auto* vl = new QVBoxLayout(card);
-    vl->setContentsMargins(3, 3, 3, 4);
-    vl->setSpacing(0);
+    row->addWidget(new CodexAgentGlossyIcon(ex.isBuiltIn, false, wf.graph.nodes.size() >= 3, rowCard), 0, Qt::AlignVCenter);
 
-    const QString badge = acquired ? QString("已拥有 · %1").arg(ex.sourceType) : ex.sourceType;
-    auto* cover = new RealCoverBanner(loadStoreAsset(ex.coverAsset),
-                                      wf.graph,
-                                      QColor(ex.pastelTintHex.isEmpty() ? "#E4F1FD" : ex.pastelTintHex),
-                                      badge,
-                                      th.dark,
-                                      14.0,
-                                      card);
-    cover->setFixedHeight(128);
-    vl->addWidget(cover);
+    auto* mid = new QVBoxLayout();
+    mid->setContentsMargins(0, 0, 0, 0);
+    mid->setSpacing(2);
 
-    auto* body = new QWidget(card);
-    body->setStyleSheet("background: transparent;");
-    auto* bl = new QVBoxLayout(body);
-    bl->setContentsMargins(13, 11, 13, 10);
-    bl->setSpacing(6);
-
-    auto* r1 = new QHBoxLayout();
-    r1->setContentsMargins(0, 0, 0, 0);
-    r1->setSpacing(6);
-
-    auto* nameLbl = new ElidedLabel(wf.name, body);
+    auto* nameLbl = new ElidedLabel(wf.name, rowCard);
     nameLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    nameLbl->setStyleSheet(QString("font-size:13.5px; font-weight:700; color:%1; background:transparent;").arg(th.inkPrimary.name()));
-    r1->addWidget(nameLbl, 1);
-
-    if (ex.isBuiltIn || ex.isOfficial) {
-        auto* offPill = new QLabel(ex.isBuiltIn ? "官方内置" : "商城", body);
-        offPill->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-        offPill->setStyleSheet(QString("font-size:10px; font-weight:600; color:%1; background:%2; border-radius:4px; padding:1px 6px;")
-                                   .arg(th.dark ? QString("#93C5FD") : QString("#1D4ED8"),
-                                        th.dark ? QString("#1A263D") : QString("#EFF6FF")));
-        r1->addWidget(offPill);
-    }
-    bl->addLayout(r1);
+    nameLbl->setStyleSheet(QString("font-size:13.5px; font-weight:600; color:%1; background:transparent;").arg(th.inkPrimary.name()));
+    mid->addWidget(nameLbl);
 
     const QString sub = ex.shortPitch.trimmed().isEmpty() ? wf.description.trimmed() : ex.shortPitch.trimmed();
-    auto* subLbl = new ElidedLabel(sub, body);
+    auto* subLbl = new ElidedLabel(sub, rowCard);
     subLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    subLbl->setStyleSheet(QString("font-size:11.5px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
-    bl->addWidget(subLbl);
+    subLbl->setStyleSheet(QString("font-size:12px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
+    mid->addWidget(subLbl);
+    row->addLayout(mid, 1);
 
-    auto* chips = new QHBoxLayout();
-    chips->setContentsMargins(0, 1, 0, 0);
-    chips->setSpacing(5);
-    const QStringList displayTags = ex.tags.isEmpty()
-                                        ? QStringList{QString("%1 节点").arg(wf.graph.nodes.size()), QString("%1 连线").arg(wf.graph.wires.size())}
-                                        : ex.tags;
-    for (int i = 0; i < qMin(2, displayTags.size()); ++i) {
-        auto* tg = new QLabel(displayTags[i], body);
-        tg->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-        tg->setStyleSheet(QString("font-size:10.5px; color:%1; background:%2; border-radius:5px; padding:2px 7px;")
-                              .arg(th.dark ? QString("#9CA3B4") : QString("#5C6474"),
-                                   th.dark ? QString("#222632") : QString("#F3F4F6")));
-        chips->addWidget(tg);
-    }
-    chips->addStretch(1);
-    bl->addLayout(chips);
-
-    bl->addStretch(1);
-
-    // Commercial Footer: Price / Ownership on left, Acquire / Go-To-Personal on right (NO direct unpurchased use!)
-    auto* foot = new QHBoxLayout();
-    foot->setContentsMargins(0, 0, 0, 0);
-    foot->setSpacing(6);
-
-    auto* priceLbl = new QLabel(acquired ? QString("已拥有 · %1 节点").arg(wf.graph.nodes.size())
-                                         : QString("%1 · %2 节点").arg(formatPriceTag(ex.priceCents)).arg(wf.graph.nodes.size()),
-                                body);
-    priceLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    priceLbl->setStyleSheet(QString("font-size:11.5px; font-weight:%1; color:%2; background:transparent;")
-                                .arg(acquired ? "600" : "700",
-                                     acquired ? (th.dark ? QString("#6EE7B7") : QString("#059669")) : th.inkPrimary.name()));
-    foot->addWidget(priceLbl);
-    foot->addStretch(1);
-
-    auto* actBtn = new QPushButton(acquired ? "去个人库" : (ex.priceCents > 0 ? "购买" : "获取"), body);
-    actBtn->setFixedHeight(25);
-    actBtn->setCursor(Qt::PointingHandCursor);
-    if (!acquired) {
-        actBtn->setStyleSheet(QString(
-            "QPushButton { background:%1; color:%2; border:none; border-radius:7px; padding:0 12px; font-size:11.5px; font-weight:600; }"
-            "QPushButton:hover { background:%3; }"
-        ).arg(th.primaryBtnBg.name(), th.primaryBtnFg.name(), th.primaryBtnHover.name()));
-        connect(actBtn, &QPushButton::clicked, this, [this, ex]() { acquireStoreItem(ex); });
+    if (acquired) {
+        auto* chk = new QLabel(rowCard);
+        chk->setFixedSize(16, 16);
+        chk->setAlignment(Qt::AlignCenter);
+        chk->setPixmap(renderVectorPixmap(IconId::Check, 13, th.inkMuted, 1.8));
+        chk->setStyleSheet("background: transparent;");
+        chk->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        row->addWidget(chk, 0, Qt::AlignVCenter);
     } else {
-        actBtn->setStyleSheet(QString(
-            "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:7px; padding:0 11px; font-size:11.5px; font-weight:500; }"
-            "QPushButton:hover { background:%4; border-color:%5; }"
-        ).arg(th.dark ? QString("#1E212C") : QString("#FFFFFF"),
-              th.inkPrimary.name(),
-              th.dark ? QString("#313647") : QString("#DCE0E8"),
-              th.surfaceHover.name(),
-              th.borderHover.name()));
-        connect(actBtn, &QPushButton::clicked, this, [this]() {
-            activeTab_ = StoreTab::PersonalLibrary;
-            rebuildTopTabs();
-            rebuildMainContent();
-        });
+        auto* addBtn = new QPushButton(rowCard);
+        addBtn->setFixedSize(26, 26);
+        addBtn->setCursor(Qt::PointingHandCursor);
+        addBtn->setToolTip(ex.priceCents > 0 ? QString("购买 %1").arg(formatPriceTag(ex.priceCents)) : "免费获取");
+        addBtn->setIcon(renderVectorIcon(IconId::Plus, th.inkSecondary, 14));
+        addBtn->setStyleSheet(QString("QPushButton { background:transparent; border:1px solid %1; border-radius:13px; padding:0; } QPushButton:hover { background:%2; }").arg(th.border.name(), th.surfaceHover.name()));
+        connect(addBtn, &QPushButton::clicked, this, [this, ex]() { acquireStoreItem(ex); });
+        row->addWidget(addBtn, 0, Qt::AlignVCenter);
     }
-    foot->addWidget(actBtn);
-    bl->addLayout(foot);
-
-    vl->addWidget(body, 1);
-    return card;
+    return rowCard;
 }
 
-// ==================== TAB 2: 个人智能体 (个人的 — Owned Store Items + Personal SQLite Workflows) ====================
+// ==================== TAB: 个人智能体 (Strict 50%/50% Codex 2-Column Grid) ====================
 void AgentStorePage::buildPersonalLibraryView() {
     const auto& th = theme_;
     const QString q = searchEd_ ? searchEd_->text().trimmed().toLower() : QString();
 
-    struct OwnedEntry {
-        WorkflowRecord wf;
-        bool isBuiltIn = false;
-    };
+    struct OwnedEntry { WorkflowRecord wf; bool isBuiltIn = false; };
     std::vector<OwnedEntry> allOwned;
     for (const auto& ex : storeCatalog_) {
-        if (ex.isBuiltIn && isStoreItemAcquired(ex.workflow.id)) {
-            allOwned.push_back({ex.workflow, true});
-        }
+        if (ex.isBuiltIn && isStoreItemAcquired(ex.workflow.id)) allOwned.push_back({ex.workflow, true});
     }
-    for (const auto& wf : personalAgents_) {
-        allOwned.push_back({wf, false});
-    }
-
-    int multiCnt = 0, draftCnt = 0;
-    for (const auto& e : allOwned) {
-        if (e.wf.graph.nodes.size() >= 3) ++multiCnt;
-        else ++draftCnt;
-    }
-
-    auto* topBar = new QHBoxLayout();
-    topBar->setContentsMargins(2, 0, 2, 2);
-    topBar->setSpacing(8);
-
-    auto addFilterPill = [&](const QString& label, PersonalFilter f) {
-        const bool active = (personalFilter_ == f);
-        auto* btn = new QPushButton(label, centerWrap_);
-        btn->setFixedHeight(30);
-        btn->setCursor(Qt::PointingHandCursor);
-        btn->setStyleSheet(QString(
-            "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:15px; padding:0 13px; font-size:12px; font-weight:%4; }"
-            "QPushButton:hover { background:%5; color:%6; border-color:%7; }"
-        ).arg(active ? th.inkPrimary.name() : (th.dark ? QString("#161820") : QString("#FFFFFF")),
-              active ? (th.dark ? QString("#111318") : QString("#FFFFFF")) : th.inkSecondary.name(),
-              active ? th.inkPrimary.name() : (th.dark ? QString("#252936") : QString("#E8EBF0")),
-              active ? "600" : "500",
-              active ? th.primaryBtnHover.name() : th.surfaceHover.name(),
-              active ? (th.dark ? QString("#111318") : QString("#FFFFFF")) : th.inkPrimary.name(),
-              active ? th.inkPrimary.name() : th.borderHover.name()));
-        connect(btn, &QPushButton::clicked, this, [this, f]() {
-            if (personalFilter_ != f) {
-                personalFilter_ = f;
-                rebuildMainContent();
-            }
-        });
-        topBar->addWidget(btn);
-    };
-
-    addFilterPill(QString("全部个人 (%1)").arg(allOwned.size()), PersonalFilter::All);
-    if (multiCnt > 0) addFilterPill(QString("多节点协作 (%1)").arg(multiCnt), PersonalFilter::MultiNode);
-    if (draftCnt > 0) addFilterPill(QString("单兵 / 草稿 (%1)").arg(draftCnt), PersonalFilter::Drafts);
-
-    topBar->addStretch(1);
-
-    auto* impBtn = new QPushButton("  导入到个人", centerWrap_);
-    impBtn->setFixedHeight(30);
-    impBtn->setCursor(Qt::PointingHandCursor);
-    impBtn->setIcon(renderVectorIcon(IconId::Folder, th.inkSecondary, 13));
-    impBtn->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:9px; padding:0 12px; font-size:12px; }"
-        "QPushButton:hover { background:%4; border-color:%5; }"
-    ).arg(th.dark ? QString("#161820") : QString("#FFFFFF"),
-          th.inkPrimary.name(),
-          th.dark ? QString("#252936") : QString("#E5E7EB"),
-          th.surfaceHover.name(),
-          th.borderHover.name()));
-    connect(impBtn, &QPushButton::clicked, this, &AgentStorePage::importPersonalJsonAgent);
-    topBar->addWidget(impBtn);
-    contentLay_->addLayout(topBar);
+    for (const auto& wf : personalAgents_) allOwned.push_back({wf, false});
 
     std::vector<OwnedEntry> filtered;
     for (const auto& e : allOwned) {
@@ -1388,33 +1200,39 @@ void AgentStorePage::buildPersonalLibraryView() {
         filtered.push_back(e);
     }
 
+    auto* secWrap = new QWidget(bodyHost_);
+    secWrap->setStyleSheet("background: transparent;");
+    auto* vl = new QVBoxLayout(secWrap);
+    vl->setContentsMargins(0, 0, 0, 0);
+    vl->setSpacing(10);
+
+    auto* hLbl = new QLabel("个人智能体", secWrap);
+    hLbl->setStyleSheet(QString("font-size:13.5px; font-weight:500; color:%1; background:transparent;").arg(th.inkPrimary.name()));
+    vl->addWidget(hLbl);
+
+    auto* hairline = new QFrame(secWrap);
+    hairline->setFixedHeight(1);
+    hairline->setStyleSheet(QString("background:%1; border:none;").arg(th.dark ? QString("#222227") : QString("#EAECEF")));
+    vl->addWidget(hairline);
+
     if (filtered.empty()) {
-        auto* emptyBox = new QFrame(centerWrap_);
-        emptyBox->setObjectName("personalEmptyBox");
-        emptyBox->setStyleSheet(QString("#personalEmptyBox { background:%1; border:1.5px dashed %2; border-radius:16px; }")
-                                    .arg(th.dark ? QString("#141720") : QString("#FFFFFF"),
-                                         th.dark ? QString("#2A3042") : QString("#DCE0E8")));
-        auto* el = new QVBoxLayout(emptyBox);
-        el->setContentsMargins(24, 48, 24, 48);
-        el->setSpacing(10);
-        auto* msg = new QLabel(allOwned.empty()
-                                   ? "你的个人智能体库目前为空。可前往「智能体商城」获取后使用，或点击右上角「新建智能体」。"
-                                   : "当前筛选条件下没有匹配的个人智能体。",
-                               emptyBox);
-        msg->setAlignment(Qt::AlignCenter);
-        msg->setStyleSheet(QString("font-size:13px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
-        el->addWidget(msg);
-        contentLay_->addWidget(emptyBox);
+        auto* msg = new QLabel(
+            allOwned.empty() ? "个人智能体库为空，点击右上角「+」新建或从官方商城获取。"
+                             : "当前筛选条件下没有匹配的个人智能体。",
+            secWrap);
+        msg->setStyleSheet(QString("font-size:12.5px; color:%1; padding:18px 2px; background:transparent;").arg(th.inkMuted.name()));
+        vl->addWidget(msg);
+        contentLay_->addWidget(secWrap);
         return;
     }
 
     const int cols = qMax(1, lastGridCols_);
-    auto* gridHost = new QWidget(centerWrap_);
+    auto* gridHost = new QWidget(secWrap);
     gridHost->setStyleSheet("background: transparent;");
     auto* grid = new QGridLayout(gridHost);
-    grid->setContentsMargins(0, 0, 0, 0);
-    grid->setHorizontalSpacing(14);
-    grid->setVerticalSpacing(14);
+    grid->setContentsMargins(0, 4, 0, 0);
+    grid->setHorizontalSpacing(24);
+    grid->setVerticalSpacing(6);
     for (int c = 0; c < cols; ++c) grid->setColumnStretch(c, 1);
 
     for (size_t i = 0; i < filtered.size(); ++i) {
@@ -1422,159 +1240,63 @@ void AgentStorePage::buildPersonalLibraryView() {
         const bool isAct = e.isBuiltIn ? activeThreadWorkflowId_.isEmpty() : (e.wf.id == activeThreadWorkflowId_);
         grid->addWidget(createPersonalCard(e.wf, e.isBuiltIn, isAct), static_cast<int>(i) / cols, static_cast<int>(i) % cols);
     }
-    contentLay_->addWidget(gridHost);
+    if (cols == 2 && (filtered.size() % 2 == 1)) {
+        grid->addWidget(makeAgentGridSpacer(gridHost), static_cast<int>(filtered.size()) / 2, 1);
+    }
+    vl->addWidget(gridHost);
+    contentLay_->addWidget(secWrap);
 }
 
 QWidget* AgentStorePage::createPersonalCard(const WorkflowRecord& wf, bool isBuiltIn, bool isActive) {
     const auto& th = theme_;
-    const int thrCnt = threadCountFor(wf.id, isBuiltIn);
-    const int runCnt = runCountFor(wf.id, isBuiltIn);
-    const QString tintHex = isBuiltIn ? QString("#E4F1FD")
-                            : ((wf.graph.nodes.size() >= 4) ? QString("#EBF2FA")
-                               : (wf.graph.wires.empty() ? QString("#F1F3F6") : QString("#EBF5F0")));
+    const bool fromPlugin = !wf.sourcePluginId.trimmed().isEmpty();
 
     DetailTarget target;
     target.isStoreItem = false;
     target.isBuiltIn = isBuiltIn;
     target.isAcquired = true;
     target.workflow = wf;
-    target.sourceType = isBuiltIn ? "商城已购 · 官方内置" : "个人自建";
+    target.sourceType = isBuiltIn ? "官方内置" : (fromPlugin ? "插件内置" : "个人自建");
     target.roleType = isBuiltIn ? "内置旗舰" : inferPersonalRole(wf);
     target.coverAsset = isBuiltIn ? "cover_core.png" : QString();
-    target.pastelTintHex = tintHex;
-    target.threadCount = thrCnt;
-    target.runCount = runCnt;
+    target.pastelTintHex = isBuiltIn ? QString("#E4F1FD") : QString("#EBF2FA");
+    target.threadCount = threadCountFor(wf.id, isBuiltIn);
+    target.runCount = runCountFor(wf.id, isBuiltIn);
 
-    auto* card = new BoutiqueCardFrame(th, isActive, [this, target]() { openDetailModal(target); }, centerWrap_);
-    card->setFixedHeight(258);
+    auto* rowCard = new CodexAgentRow(th, [this, target]() { openDetailModal(target); }, bodyHost_);
+    auto* row = new QHBoxLayout(rowCard);
+    row->setContentsMargins(8, 10, 10, 10);
+    row->setSpacing(12);
 
-    auto* vl = new QVBoxLayout(card);
-    vl->setContentsMargins(3, 3, 3, 4);
-    vl->setSpacing(0);
+    row->addWidget(new CodexAgentGlossyIcon(isBuiltIn, fromPlugin, wf.graph.nodes.size() >= 3, rowCard), 0, Qt::AlignVCenter);
 
-    const QString badge = isActive ? QString("当前对话 · %1").arg(target.roleType) : (isBuiltIn ? QString("商城已购 · 官方") : target.roleType);
-    auto* cover = new RealCoverBanner(loadStoreAsset(target.coverAsset), wf.graph, QColor(tintHex), badge, th.dark, 14.0, card);
-    cover->setFixedHeight(124);
-    vl->addWidget(cover);
+    auto* mid = new QVBoxLayout();
+    mid->setContentsMargins(0, 0, 0, 0);
+    mid->setSpacing(2);
 
-    auto* body = new QWidget(card);
-    body->setStyleSheet("background: transparent;");
-    auto* bl = new QVBoxLayout(body);
-    bl->setContentsMargins(13, 10, 11, 10);
-    bl->setSpacing(5);
-
-    auto* r1 = new QHBoxLayout();
-    r1->setContentsMargins(0, 0, 0, 0);
-    r1->setSpacing(5);
-
-    auto* nameLbl = new ElidedLabel(wf.name, body);
+    auto* nameLbl = new ElidedLabel(wf.name, rowCard);
     nameLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    nameLbl->setStyleSheet(QString("font-size:13.5px; font-weight:700; color:%1; background:transparent;").arg(th.inkPrimary.name()));
-    r1->addWidget(nameLbl, 1);
-
-    auto* moreBtn = new QPushButton(QStringLiteral("•••"), body);
-    moreBtn->setFixedSize(26, 22);
-    moreBtn->setCursor(Qt::PointingHandCursor);
-    moreBtn->setToolTip(isBuiltIn ? "管理已购智能体" : "管理此个人智能体（编辑 / 复制 / 导出 / 删除）");
-    moreBtn->setStyleSheet(QString(
-        "QPushButton { background:transparent; color:%1; border:none; border-radius:6px; padding:0; font-size:9px; letter-spacing:1px; }"
-        "QPushButton:hover { background:%2; color:%3; }"
-    ).arg(th.inkMuted.name(), th.surfaceHover.name(), th.inkPrimary.name()));
-    connect(moreBtn, &QPushButton::clicked, this, [this, moreBtn, wf, isBuiltIn, target]() {
-        CleanMenu m(theme_, this);
-        m.setMinCardWidth(176);
-        QAction* detAct = m.addAction(renderVectorIcon(IconId::Eye, theme_.inkSecondary, 13), isBuiltIn ? "查看详情" : "编辑名称与简介");
-        connect(detAct, &QAction::triggered, this, [this, target]() { openDetailModal(target); });
-
-        QAction* dupAct = m.addAction(renderVectorIcon(IconId::Copy, theme_.inkSecondary, 13), isBuiltIn ? "派生自定义副本" : "复制副本");
-        connect(dupAct, &QAction::triggered, this, [this, wf, isBuiltIn]() {
-            saveToPersonalLibrary(wf, isBuiltIn ? QString("自定义默认智能体") : (wf.name + " 副本"));
-        });
-
-        QAction* expAct = m.addAction(renderVectorIcon(IconId::Package, theme_.inkSecondary, 13), "导出插件包…");
-        connect(expAct, &QAction::triggered, this, [this, wf]() {
-            ExportDialog dlg(wf, QDir(dataDir_).filePath("exports"), this);
-            dlg.exec();
-        });
-
-        m.addSeparator();
-        if (isBuiltIn) {
-            QAction* rmAct = m.addAction(renderVectorIcon(IconId::Trash, theme_.dark ? QColor("#F87171") : QColor("#B91C1C"), 13), "移出个人库");
-            connect(rmAct, &QAction::triggered, this, [this, wf]() { removeAcquiredStoreItem(wf.id, wf.name); });
-        } else {
-            QAction* delAct = m.addAction(renderVectorIcon(IconId::Trash, theme_.dark ? QColor("#F87171") : QColor("#B91C1C"), 13), "删除智能体");
-            connect(delAct, &QAction::triggered, this, [this, wf]() { deletePersonalAgent(wf); });
-        }
-        m.execAlignedBelow(moreBtn, true, 4);
-    });
-    r1->addWidget(moreBtn);
-    bl->addLayout(r1);
+    nameLbl->setStyleSheet(QString("font-size:13.5px; font-weight:600; color:%1; background:transparent;").arg(th.inkPrimary.name()));
+    mid->addWidget(nameLbl);
 
     QString desc = wf.description.trimmed();
     if (desc.isEmpty()) desc = QString("%1 个节点 · %2 条连线").arg(wf.graph.nodes.size()).arg(wf.graph.wires.size());
-    auto* subLbl = new ElidedLabel(desc, body);
+    auto* subLbl = new ElidedLabel(desc, rowCard);
     subLbl->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    subLbl->setStyleSheet(QString("font-size:11.5px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
-    bl->addWidget(subLbl);
+    subLbl->setStyleSheet(QString("font-size:12px; color:%1; background:transparent;").arg(th.inkSecondary.name()));
+    mid->addWidget(subLbl);
+    row->addLayout(mid, 1);
 
-    auto* chips = new QHBoxLayout();
-    chips->setContentsMargins(0, 1, 0, 0);
-    chips->setSpacing(5);
-    const size_t maxCh = qMin<size_t>(2, wf.graph.nodes.size());
-    for (size_t i = 0; i < maxCh; ++i) {
-        auto* ch = new QLabel(wf.graph.nodes[i].label.left(8), body);
-        ch->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-        ch->setStyleSheet(QString("font-size:10.5px; color:%1; background:%2; border-radius:5px; padding:2px 7px;")
-                              .arg(th.dark ? QString("#9CA3B4") : QString("#5C6474"),
-                                   th.dark ? QString("#222632") : QString("#F3F4F6")));
-        chips->addWidget(ch);
-    }
-    chips->addStretch(1);
-    bl->addLayout(chips);
-
-    bl->addStretch(1);
-
-    auto* foot = new QHBoxLayout();
-    foot->setContentsMargins(0, 0, 2, 0);
-    foot->setSpacing(6);
-
-    const QString stText = (thrCnt > 0)
-                               ? QString("%1 个对话 · %2 节点").arg(thrCnt).arg(wf.graph.nodes.size())
-                               : QString("%1 节点 · %2 连线").arg(wf.graph.nodes.size()).arg(wf.graph.wires.size());
-    auto* st = new QLabel(stText, body);
-    st->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    st->setStyleSheet(QString("font-size:11px; color:%1; background:transparent;").arg(th.inkMuted.name()));
-    foot->addWidget(st);
-    foot->addStretch(1);
-
-    auto* editBtn = new QPushButton("画布", body);
-    editBtn->setFixedHeight(25);
-    editBtn->setCursor(Qt::PointingHandCursor);
-    editBtn->setStyleSheet(QString(
-        "QPushButton { background:transparent; color:%1; border:1px solid %2; border-radius:7px; padding:0 9px; font-size:11px; }"
-        "QPushButton:hover { background:%3; border-color:%4; }"
-    ).arg(th.inkSecondary.name(), th.border.name(), th.surfaceHover.name(), th.borderHover.name()));
-    connect(editBtn, &QPushButton::clicked, this, [this, id = wf.id]() { emit openAgentCanvasRequested(id); });
-
-    auto* goBtn = new QPushButton("召唤", body);
-    goBtn->setFixedHeight(25);
-    goBtn->setCursor(Qt::PointingHandCursor);
-    goBtn->setStyleSheet(QString(
-        "QPushButton { background:%1; color:%2; border:1px solid %3; border-radius:7px; padding:0 11px; font-size:11.5px; font-weight:600; }"
-        "QPushButton:hover { background:%4; color:%5; border-color:%4; }"
-    ).arg(th.dark ? QString("#1E212C") : QString("#FFFFFF"),
-          th.inkPrimary.name(),
-          th.dark ? QString("#313647") : QString("#DCE0E8"),
-          th.inkPrimary.name(),
-          th.dark ? QString("#111318") : QString("#FFFFFF")));
-    connect(goBtn, &QPushButton::clicked, this, [this, id = wf.id]() { emit summonAgentRequested(id, {}); });
-
-    foot->addWidget(editBtn);
-    foot->addWidget(goBtn);
-    bl->addLayout(foot);
-
-    vl->addWidget(body, 1);
-    return card;
+    // Whisper-quiet Codex right indicator (✓ for active/owned; click row for full Detail Modal with Summon & Canvas!)
+    auto* chk = new QLabel(rowCard);
+    chk->setFixedSize(16, 16);
+    chk->setAlignment(Qt::AlignCenter);
+    chk->setPixmap(renderVectorPixmap(IconId::Check, 13, isActive ? (th.dark ? QColor("#6EE7B7") : QColor("#059669")) : th.inkMuted, 1.8));
+    chk->setToolTip(isActive ? "当前对话使用中（点击查看详情 / 打开画布）" : "点击打开详情、召唤对话或编辑画布");
+    chk->setStyleSheet("background: transparent;");
+    chk->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    row->addWidget(chk, 0, Qt::AlignVCenter);
+    return rowCard;
 }
 
 // ==================== Centered Detail Modal (100% Real Data) ====================

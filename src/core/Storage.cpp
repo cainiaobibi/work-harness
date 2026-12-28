@@ -1,8 +1,11 @@
 #include "core/Storage.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QSqlError>
 #include <QSqlQuery>
 
@@ -202,6 +205,75 @@ bool Storage::init() {
             approval_override TEXT NOT NULL DEFAULT 'inherit',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        );)",
+        R"(CREATE TABLE IF NOT EXISTS plugins (
+            id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            version TEXT NOT NULL DEFAULT '1.0.0',
+            description TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT 'general',
+            install_mode TEXT NOT NULL DEFAULT 'managed',
+            trust_tier TEXT NOT NULL DEFAULT 'untrusted',
+            approved_fingerprint TEXT NOT NULL DEFAULT '',
+            install_dir TEXT NOT NULL DEFAULT '',
+            source_url TEXT NOT NULL DEFAULT '',
+            manifest_json TEXT NOT NULL DEFAULT '{}',
+            config_json TEXT NOT NULL DEFAULT '{}',
+            secret_config_json TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            installed_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );)",
+        R"(CREATE TABLE IF NOT EXISTS mcp_servers (
+            id TEXT PRIMARY KEY,
+            plugin_id TEXT DEFAULT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+            plugin_server_key TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            transport TEXT NOT NULL DEFAULT 'stdio',
+            command_or_url TEXT NOT NULL DEFAULT '',
+            args TEXT NOT NULL DEFAULT '',
+            args_json TEXT NOT NULL DEFAULT '[]',
+            cwd TEXT NOT NULL DEFAULT '',
+            env_json TEXT NOT NULL DEFAULT '',
+            headers_json TEXT NOT NULL DEFAULT '',
+            source_url TEXT NOT NULL DEFAULT '',
+            install_dir TEXT NOT NULL DEFAULT '',
+            approval_override TEXT NOT NULL DEFAULT 'inherit',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL DEFAULT ''
+        );)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_plugin_key ON mcp_servers(plugin_id, plugin_server_key) WHERE plugin_id IS NOT NULL AND plugin_server_key != '';",
+        R"(CREATE TABLE IF NOT EXISTS mcp_cached_tools (
+            server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+            tool_name TEXT NOT NULL,
+            server_name TEXT NOT NULL DEFAULT '',
+            qualified_name TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            input_schema_json TEXT NOT NULL DEFAULT '{}',
+            server_hint_safety TEXT NOT NULL DEFAULT 'workspace_write',
+            user_safety_override TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (server_id, tool_name)
+        );)",
+        R"(CREATE TABLE IF NOT EXISTS skill_policies (
+            skill_key TEXT PRIMARY KEY,
+            plugin_id TEXT DEFAULT NULL REFERENCES plugins(id) ON DELETE CASCADE,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL DEFAULT ''
+        );)",
+        R"(CREATE TABLE IF NOT EXISTS local_runtime_overrides (
+            scope_key TEXT PRIMARY KEY,
+            command_override TEXT NOT NULL DEFAULT '',
+            cwd_override TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );)",
+        R"(CREATE TABLE IF NOT EXISTS sync_tombstones (
+            entity_kind TEXT NOT NULL,
+            entity_key TEXT NOT NULL,
+            deleted_rev INTEGER NOT NULL DEFAULT 0,
+            deleted_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (entity_kind, entity_key)
         );)"
     };
 
@@ -212,17 +284,29 @@ bool Storage::init() {
         }
     }
 
+    // Idempotent column upgrades on workflows table (100% backward compatible with existing DBs)
+    ensureColumnExists(database, "workflows", "source_plugin_id",
+                       "ALTER TABLE workflows ADD COLUMN source_plugin_id TEXT NOT NULL DEFAULT ''");
+    ensureColumnExists(database, "workflows", "plugin_workflow_key",
+                       "ALTER TABLE workflows ADD COLUMN plugin_workflow_key TEXT NOT NULL DEFAULT ''");
+    ensureColumnExists(database, "workflows", "user_modified",
+                       "ALTER TABLE workflows ADD COLUMN user_modified INTEGER NOT NULL DEFAULT 0");
+
     // Auto-heal legacy threads accidentally bound to visualization-only "builtin_default_agent"
     // so they always route to the real DefaultAgentEngine (with live tool logs) instead of mock ExecutionEngine!
     {
         QSqlQuery heal(database);
         heal.exec("UPDATE threads SET workflow_id='' WHERE workflow_id='builtin_default_agent'");
-        // Also recover any orphaned workflow runs left in 'running' status from prior crashes or forced exits!
+        // Recover orphaned workflow runs left in BOTH 'running' and 'waiting_human' from prior crashes!
         heal.exec("UPDATE runs SET status='interrupted', "
-                  "error=CASE WHEN error='' THEN 'Recovered orphaned running state on startup' ELSE error END, "
+                  "error=CASE WHEN error='' THEN 'Recovered orphaned active run state on startup' ELSE error END, "
                   "finished_at=CASE WHEN finished_at='' THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now') ELSE finished_at END "
-                  "WHERE status='running'");
+                  "WHERE status IN ('running', 'waiting_human')");
     }
+
+    // One-time transactional migration from legacy app_settings MCP JSON blobs -> normalized tables
+    migrateLegacyMcpSettingsIfNeeded();
+    pruneExpiredTombstones(90);
 
     // Transparently migrate any legacy plaintext provider API keys to DPAPI ciphertext at rest
     {
@@ -249,7 +333,7 @@ bool Storage::init() {
 
 QString Storage::protectSecret(const QString& plain) {
     const QString trimmed = plain.trimmed();
-    if (trimmed.isEmpty() || trimmed.startsWith("dpapi:")) return trimmed;
+    if (trimmed.isEmpty() || trimmed.startsWith("dpapi:") || trimmed.startsWith("plain_unsupported:")) return trimmed;
 #ifdef Q_OS_WIN
     const QByteArray raw = trimmed.toUtf8();
     DATA_BLOB inBlob{};
@@ -262,12 +346,15 @@ QString Storage::protectSecret(const QString& plain) {
         LocalFree(outBlob.pbData);
         return QString("dpapi:") + QString::fromLatin1(cipher.toBase64());
     }
+    return QString(); // Never silently downgrade to plaintext if DPAPI fails on Windows!
+#else
+    return QString("plain_unsupported:") + trimmed;
 #endif
-    return trimmed;
 }
 
 QString Storage::unprotectSecret(const QString& stored) {
     const QString trimmed = stored.trimmed();
+    if (trimmed.startsWith("plain_unsupported:")) return trimmed.mid(18);
     if (!trimmed.startsWith("dpapi:")) return trimmed;
 #ifdef Q_OS_WIN
     const QByteArray cipher = QByteArray::fromBase64(trimmed.mid(6).toLatin1());
@@ -286,8 +373,128 @@ QString Storage::unprotectSecret(const QString& stored) {
     }
     return {};
 #else
-    return trimmed;
+    return {};
 #endif
+}
+
+bool Storage::ensureColumnExists(QSqlDatabase& database, const QString& table, const QString& column, const QString& alterSql) {
+    QSqlQuery info(database);
+    if (!info.exec(QString("PRAGMA table_info(%1)").arg(table))) return false;
+    while (info.next()) {
+        if (info.value(1).toString().compare(column, Qt::CaseInsensitive) == 0) return true;
+    }
+    QSqlQuery alt(database);
+    return alt.exec(alterSql);
+}
+
+bool Storage::runInTransaction(const std::function<bool()>& fn) {
+    QSqlDatabase database = db();
+    if (!database.isOpen()) return false;
+    const bool outer = (txDepth_ == 0);
+    const QString spName = outer ? QString() : QString("sp_af_%1").arg(txDepth_);
+    QSqlQuery q(database);
+    if (outer) {
+        if (!q.exec("BEGIN IMMEDIATE")) {
+            lastError_ = "BEGIN IMMEDIATE: " + q.lastError().text();
+            return false;
+        }
+    } else {
+        if (!q.exec("SAVEPOINT " + spName)) {
+            lastError_ = "SAVEPOINT: " + q.lastError().text();
+            return false;
+        }
+    }
+    ++txDepth_;
+    bool ok = false;
+    try {
+        ok = fn();
+    } catch (...) {
+        ok = false;
+    }
+    --txDepth_;
+
+    QSqlQuery fin(database);
+    if (ok) {
+        if (outer) {
+            if (!fin.exec("COMMIT")) {
+                lastError_ = "COMMIT: " + fin.lastError().text();
+                fin.exec("ROLLBACK");
+                return false;
+            }
+        } else {
+            fin.exec("RELEASE SAVEPOINT " + spName);
+        }
+        return true;
+    }
+    if (outer) {
+        fin.exec("ROLLBACK");
+    } else {
+        fin.exec("ROLLBACK TO SAVEPOINT " + spName);
+        fin.exec("RELEASE SAVEPOINT " + spName);
+    }
+    return false;
+}
+
+void Storage::migrateLegacyMcpSettingsIfNeeded() {
+    if (getSetting("mcp_tables_migrated_v2", "0") == "1") return;
+    const QString rawServers = getSetting("mcp_servers_json", "");
+    const QString rawTools = getSetting("mcp_tools_cache_json", "");
+
+    runInTransaction([&]() {
+        if (!rawServers.trimmed().isEmpty()) {
+            const QJsonArray arr = QJsonDocument::fromJson(rawServers.toUtf8()).array();
+            for (const QJsonValue& v : arr) {
+                if (!v.isObject()) continue;
+                const QJsonObject o = v.toObject();
+                McpServerConfig c;
+                c.id = o.value("id").toString();
+                if (c.id.isEmpty()) c.id = generateId("mcp");
+                c.name = o.value("name").toString().trimmed();
+                if (c.name.isEmpty()) continue;
+                c.transport = o.value("transport").toString("stdio").trimmed().toLower();
+                if (c.transport != "http") c.transport = "stdio";
+                c.commandOrUrl = o.value("commandOrUrl").toString().trimmed();
+                c.args = o.value("args").toString();
+                for (const auto& av : o.value("argsList").toArray()) c.argsList << av.toString();
+                c.cwd = o.value("cwd").toString().trimmed();
+                c.envJson = unprotectSecret(o.value("envJson").toString());
+                c.headersJson = unprotectSecret(o.value("headersJson").toString());
+                c.sourceUrl = o.value("sourceUrl").toString().trimmed();
+                c.installDir = o.value("installDir").toString().trimmed();
+                c.approvalOverride = o.value("approvalOverride").toString("inherit").trimmed().toLower();
+                c.enabled = o.value("enabled").toBool(true);
+                saveMcpServer(c);
+            }
+        }
+        if (!rawTools.trimmed().isEmpty()) {
+            const QJsonObject root = QJsonDocument::fromJson(rawTools.toUtf8()).object();
+            for (auto it = root.begin(); it != root.end(); ++it) {
+                if (!it.value().isArray()) continue;
+                if (!getMcpServer(it.key()).has_value()) continue;
+                std::vector<McpCachedTool> list;
+                for (const auto& tv : it.value().toArray()) {
+                    if (!tv.isObject()) continue;
+                    const QJsonObject o = tv.toObject();
+                    McpCachedTool t;
+                    t.serverId = it.key();
+                    t.serverName = o.value("serverName").toString();
+                    t.toolName = o.value("toolName").toString();
+                    t.qualifiedName = o.value("qualifiedName").toString();
+                    t.description = o.value("description").toString();
+                    t.inputSchema = o.value("inputSchema").toObject();
+                    t.serverHintSafety = o.value("safetyLevel").toString("workspace_write");
+                    t.safetyLevel = t.serverHintSafety;
+                    if (!t.toolName.isEmpty() && !t.qualifiedName.isEmpty()) list.push_back(std::move(t));
+                }
+                if (!list.empty()) saveMcpCachedToolsForServer(it.key(), list);
+            }
+        }
+        // Clear legacy JSON blobs in the SAME transaction and set explicit sentinel so deleted servers never resurrect!
+        setSetting("mcp_servers_json", "");
+        setSetting("mcp_tools_cache_json", "");
+        setSetting("mcp_tables_migrated_v2", "1");
+        return true;
+    });
 }
 
 QString Storage::getSecretSetting(const QString& key, const QString& defaultValue) const {
@@ -318,15 +525,18 @@ static QString nonNull(const QString& s) {
 std::vector<WorkflowRecord> Storage::listWorkflows() const {
     std::vector<WorkflowRecord> out;
     QSqlQuery q(db());
-    q.exec("SELECT id, name, description, graph_json, created_at, updated_at FROM workflows ORDER BY updated_at DESC");
+    q.exec("SELECT id, name, description, graph_json, source_plugin_id, plugin_workflow_key, user_modified, created_at, updated_at FROM workflows ORDER BY updated_at DESC");
     while (q.next()) {
         WorkflowRecord r;
         r.id = q.value(0).toString();
         r.name = q.value(1).toString();
         r.description = q.value(2).toString();
         r.graph = WorkflowGraph::fromJson(parseObj(q.value(3).toString()));
-        r.createdAt = q.value(4).toString();
-        r.updatedAt = q.value(5).toString();
+        r.sourcePluginId = q.value(4).toString();
+        r.pluginWorkflowKey = q.value(5).toString();
+        r.userModified = (q.value(6).toInt() != 0);
+        r.createdAt = q.value(7).toString();
+        r.updatedAt = q.value(8).toString();
         out.push_back(std::move(r));
     }
     return out;
@@ -334,7 +544,7 @@ std::vector<WorkflowRecord> Storage::listWorkflows() const {
 
 std::optional<WorkflowRecord> Storage::getWorkflow(const QString& id) const {
     QSqlQuery q(db());
-    q.prepare("SELECT id, name, description, graph_json, created_at, updated_at FROM workflows WHERE id=?");
+    q.prepare("SELECT id, name, description, graph_json, source_plugin_id, plugin_workflow_key, user_modified, created_at, updated_at FROM workflows WHERE id=?");
     q.addBindValue(id);
     if (!q.exec() || !q.next()) return std::nullopt;
     WorkflowRecord r;
@@ -342,39 +552,81 @@ std::optional<WorkflowRecord> Storage::getWorkflow(const QString& id) const {
     r.name = q.value(1).toString();
     r.description = q.value(2).toString();
     r.graph = WorkflowGraph::fromJson(parseObj(q.value(3).toString()));
-    r.createdAt = q.value(4).toString();
-    r.updatedAt = q.value(5).toString();
+    r.sourcePluginId = q.value(4).toString();
+    r.pluginWorkflowKey = q.value(5).toString();
+    r.userModified = (q.value(6).toInt() != 0);
+    r.createdAt = q.value(7).toString();
+    r.updatedAt = q.value(8).toString();
     return r;
 }
 
-WorkflowRecord Storage::saveWorkflow(WorkflowRecord rec) {
+WorkflowRecord Storage::saveWorkflow(WorkflowRecord rec, WorkflowSaveOrigin origin) {
     const QString now = utcNowIso();
     if (rec.id.isEmpty()) rec.id = generateId("wf");
     if (rec.name.trimmed().isEmpty()) rec.name = "未命名 Agent 流程";
-    if (rec.createdAt.isEmpty()) {
-        if (const auto existing = getWorkflow(rec.id)) rec.createdAt = existing->createdAt;
-        else rec.createdAt = now;
+    const auto existing = getWorkflow(rec.id);
+    if (existing.has_value()) {
+        if (rec.createdAt.isEmpty()) rec.createdAt = existing->createdAt;
+        if (origin == WorkflowSaveOrigin::UserEdit) {
+            // Preserve plugin provenance while marking user-modified so future plugin upgrades never clobber user edits!
+            if (rec.sourcePluginId.isEmpty()) rec.sourcePluginId = existing->sourcePluginId;
+            if (rec.pluginWorkflowKey.isEmpty()) rec.pluginWorkflowKey = existing->pluginWorkflowKey;
+            rec.userModified = true;
+        }
+    } else {
+        if (rec.createdAt.isEmpty()) rec.createdAt = now;
+        if (origin == WorkflowSaveOrigin::UserEdit) rec.userModified = true;
     }
-    rec.updatedAt = now;
+    if (origin != WorkflowSaveOrigin::CloudSync || rec.updatedAt.isEmpty()) {
+        rec.updatedAt = now;
+    }
 
     QSqlQuery q(db());
     q.prepare(R"(
-        INSERT INTO workflows (id, name, description, graph_json, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO workflows (id, name, description, graph_json, source_plugin_id, plugin_workflow_key, user_modified, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             name=excluded.name,
             description=excluded.description,
             graph_json=excluded.graph_json,
+            source_plugin_id=excluded.source_plugin_id,
+            plugin_workflow_key=excluded.plugin_workflow_key,
+            user_modified=excluded.user_modified,
             updated_at=excluded.updated_at
     )");
-    q.addBindValue(rec.id);
-    q.addBindValue(rec.name.trimmed());
-    q.addBindValue(rec.description);
+    q.addBindValue(nonNull(rec.id));
+    q.addBindValue(nonNull(rec.name.trimmed()));
+    q.addBindValue(nonNull(rec.description));
     q.addBindValue(dumpObj(rec.graph.toJson()));
-    q.addBindValue(rec.createdAt);
-    q.addBindValue(rec.updatedAt);
+    q.addBindValue(nonNull(rec.sourcePluginId));
+    q.addBindValue(nonNull(rec.pluginWorkflowKey));
+    q.addBindValue(rec.userModified ? 1 : 0);
+    q.addBindValue(nonNull(rec.createdAt));
+    q.addBindValue(nonNull(rec.updatedAt));
     q.exec();
+    clearSyncTombstone("workflow", rec.id);
     return rec;
+}
+
+bool Storage::detachWorkflowsFromPlugin(const QString& pluginId, bool deleteUnmodifiedUnused) {
+    if (pluginId.trimmed().isEmpty()) return true;
+    return runInTransaction([&]() {
+        if (deleteUnmodifiedUnused) {
+            QSqlQuery del(db());
+            del.prepare(R"(
+                DELETE FROM workflows
+                WHERE source_plugin_id=?
+                  AND user_modified=0
+                  AND id NOT IN (SELECT DISTINCT workflow_id FROM threads WHERE workflow_id != '')
+            )");
+            del.addBindValue(pluginId);
+            del.exec();
+        }
+        QSqlQuery upd(db());
+        upd.prepare("UPDATE workflows SET source_plugin_id='', plugin_workflow_key='' WHERE source_plugin_id=?");
+        upd.addBindValue(pluginId);
+        return upd.exec();
+    });
 }
 
 bool Storage::deleteWorkflow(const QString& id) {
@@ -1276,6 +1528,603 @@ bool Storage::deleteCustomTool(const QString& id) {
     q.prepare("DELETE FROM custom_tools WHERE id=?");
     q.addBindValue(id);
     return q.exec() && q.numRowsAffected() > 0;
+}
+
+// ==================== Plugins Registry ====================
+
+static PluginRecord readPluginRow(const QSqlQuery& q) {
+    PluginRecord p;
+    p.id = q.value(0).toString();
+    p.slug = q.value(1).toString();
+    p.name = q.value(2).toString();
+    p.version = q.value(3).toString();
+    p.description = q.value(4).toString();
+    p.author = q.value(5).toString();
+    p.category = q.value(6).toString();
+    p.installMode = q.value(7).toString();
+    p.trustTier = q.value(8).toString();
+    p.approvedFingerprint = q.value(9).toString();
+    p.installDir = q.value(10).toString();
+    p.sourceUrl = q.value(11).toString();
+    p.manifestJson = q.value(12).toString();
+    p.configJson = q.value(13).toString();
+    p.secretConfigJson = Storage::unprotectSecret(q.value(14).toString());
+    p.enabled = (q.value(15).toInt() != 0);
+    p.installedAt = q.value(16).toString();
+    p.updatedAt = q.value(17).toString();
+    return p;
+}
+
+std::vector<PluginRecord> Storage::listPlugins() const {
+    std::vector<PluginRecord> out;
+    QSqlQuery q(db());
+    q.exec(R"(
+        SELECT id, slug, name, version, description, author, category, install_mode,
+               trust_tier, approved_fingerprint, install_dir, source_url, manifest_json,
+               config_json, secret_config_json, enabled, installed_at, updated_at
+        FROM plugins ORDER BY installed_at DESC, name ASC
+    )");
+    while (q.next()) out.push_back(readPluginRow(q));
+    return out;
+}
+
+std::optional<PluginRecord> Storage::getPlugin(const QString& id) const {
+    if (id.trimmed().isEmpty()) return std::nullopt;
+    QSqlQuery q(db());
+    q.prepare(R"(
+        SELECT id, slug, name, version, description, author, category, install_mode,
+               trust_tier, approved_fingerprint, install_dir, source_url, manifest_json,
+               config_json, secret_config_json, enabled, installed_at, updated_at
+        FROM plugins WHERE id=?
+    )");
+    q.addBindValue(id);
+    if (!q.exec() || !q.next()) return std::nullopt;
+    return readPluginRow(q);
+}
+
+std::optional<PluginRecord> Storage::getPluginBySlug(const QString& slug) const {
+    if (slug.trimmed().isEmpty()) return std::nullopt;
+    QSqlQuery q(db());
+    q.prepare(R"(
+        SELECT id, slug, name, version, description, author, category, install_mode,
+               trust_tier, approved_fingerprint, install_dir, source_url, manifest_json,
+               config_json, secret_config_json, enabled, installed_at, updated_at
+        FROM plugins WHERE slug=?
+    )");
+    q.addBindValue(slug.trimmed());
+    if (!q.exec() || !q.next()) return std::nullopt;
+    return readPluginRow(q);
+}
+
+PluginRecord Storage::savePlugin(PluginRecord rec) {
+    const QString now = utcNowIso();
+    rec.slug = rec.slug.trimmed().toLower();
+    if (rec.id.isEmpty()) rec.id = QString("plg_%1").arg(rec.slug);
+    if (rec.name.trimmed().isEmpty()) rec.name = rec.slug;
+    if (rec.version.trimmed().isEmpty()) rec.version = "1.0.0";
+    if (rec.installMode.trimmed().isEmpty()) rec.installMode = "managed";
+    if (rec.trustTier.trimmed().isEmpty()) rec.trustTier = "untrusted";
+    if (rec.manifestJson.trimmed().isEmpty()) rec.manifestJson = "{}";
+    if (rec.configJson.trimmed().isEmpty()) rec.configJson = "{}";
+    if (rec.installedAt.isEmpty()) {
+        if (const auto ex = getPlugin(rec.id)) rec.installedAt = ex->installedAt;
+        else rec.installedAt = now;
+    }
+    rec.updatedAt = now;
+
+    const QString encSecret = rec.secretConfigJson.trimmed().isEmpty()
+                                  ? QString()
+                                  : protectSecret(rec.secretConfigJson);
+
+    // Strictly ON CONFLICT DO UPDATE (NEVER INSERT OR REPLACE) so ON DELETE CASCADE never wipes MCP/Skill policies!
+    QSqlQuery q(db());
+    q.prepare(R"(
+        INSERT INTO plugins (
+            id, slug, name, version, description, author, category, install_mode,
+            trust_tier, approved_fingerprint, install_dir, source_url, manifest_json,
+            config_json, secret_config_json, enabled, installed_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            slug=excluded.slug,
+            name=excluded.name,
+            version=excluded.version,
+            description=excluded.description,
+            author=excluded.author,
+            category=excluded.category,
+            install_mode=excluded.install_mode,
+            trust_tier=excluded.trust_tier,
+            approved_fingerprint=excluded.approved_fingerprint,
+            install_dir=excluded.install_dir,
+            source_url=excluded.source_url,
+            manifest_json=excluded.manifest_json,
+            config_json=excluded.config_json,
+            secret_config_json=excluded.secret_config_json,
+            enabled=excluded.enabled,
+            updated_at=excluded.updated_at
+    )");
+    q.addBindValue(nonNull(rec.id));
+    q.addBindValue(nonNull(rec.slug));
+    q.addBindValue(nonNull(rec.name.trimmed()));
+    q.addBindValue(nonNull(rec.version.trimmed()));
+    q.addBindValue(nonNull(rec.description));
+    q.addBindValue(nonNull(rec.author));
+    q.addBindValue(nonNull(rec.category));
+    q.addBindValue(nonNull(rec.installMode));
+    q.addBindValue(nonNull(rec.trustTier));
+    q.addBindValue(nonNull(rec.approvedFingerprint));
+    q.addBindValue(nonNull(rec.installDir));
+    q.addBindValue(nonNull(rec.sourceUrl));
+    q.addBindValue(nonNull(rec.manifestJson));
+    q.addBindValue(nonNull(rec.configJson));
+    q.addBindValue(nonNull(encSecret));
+    q.addBindValue(rec.enabled ? 1 : 0);
+    q.addBindValue(nonNull(rec.installedAt));
+    q.addBindValue(nonNull(rec.updatedAt));
+    if (!q.exec()) {
+        lastError_ = "savePlugin: " + q.lastError().text();
+    } else {
+        // Atomically clear any stale tombstone for this slug on reinstall
+        clearSyncTombstone("plugin", rec.slug);
+    }
+    return rec;
+}
+
+bool Storage::setPluginEnabled(const QString& id, bool enabled) {
+    QSqlQuery q(db());
+    q.prepare("UPDATE plugins SET enabled=?, updated_at=? WHERE id=?");
+    q.addBindValue(enabled ? 1 : 0);
+    q.addBindValue(utcNowIso());
+    q.addBindValue(nonNull(id));
+    return q.exec() && q.numRowsAffected() > 0;
+}
+
+bool Storage::setPluginTrust(const QString& id, const QString& trustTier, const QString& approvedFingerprint) {
+    QSqlQuery q(db());
+    q.prepare("UPDATE plugins SET trust_tier=?, approved_fingerprint=?, updated_at=? WHERE id=?");
+    q.addBindValue(nonNull(trustTier));
+    q.addBindValue(nonNull(approvedFingerprint));
+    q.addBindValue(utcNowIso());
+    q.addBindValue(nonNull(id));
+    return q.exec() && q.numRowsAffected() > 0;
+}
+
+bool Storage::updatePluginConfig(const QString& id, const QString& configJson, const QString& secretConfigJson) {
+    const QString encSecret = secretConfigJson.trimmed().isEmpty()
+                                  ? QString()
+                                  : protectSecret(secretConfigJson);
+    QSqlQuery q(db());
+    q.prepare("UPDATE plugins SET config_json=?, secret_config_json=?, updated_at=? WHERE id=?");
+    q.addBindValue(nonNull(configJson.trimmed().isEmpty() ? QString("{}") : configJson));
+    q.addBindValue(nonNull(encSecret));
+    q.addBindValue(utcNowIso());
+    q.addBindValue(nonNull(id));
+    return q.exec() && q.numRowsAffected() > 0;
+}
+
+bool Storage::deletePlugin(const QString& id) {
+    QSqlQuery q(db());
+    q.prepare("DELETE FROM plugins WHERE id=?");
+    q.addBindValue(nonNull(id));
+    return q.exec() && q.numRowsAffected() > 0;
+}
+
+// ==================== Normalized MCP Servers & Cached Tools ====================
+
+static McpServerConfig readMcpServerRow(const QSqlQuery& q) {
+    McpServerConfig c;
+    c.id = q.value(0).toString();
+    c.pluginId = q.value(1).toString();
+    c.pluginServerKey = q.value(2).toString();
+    c.name = q.value(3).toString();
+    c.transport = q.value(4).toString();
+    if (c.transport != "http") c.transport = "stdio";
+    c.commandOrUrl = q.value(5).toString();
+    c.args = q.value(6).toString();
+    const QJsonArray al = QJsonDocument::fromJson(q.value(7).toString().toUtf8()).array();
+    for (const auto& av : al) c.argsList << av.toString();
+    c.cwd = q.value(8).toString();
+    c.envJson = Storage::unprotectSecret(q.value(9).toString());
+    c.headersJson = Storage::unprotectSecret(q.value(10).toString());
+    c.sourceUrl = q.value(11).toString();
+    c.installDir = q.value(12).toString();
+    c.approvalOverride = q.value(13).toString();
+    if (c.approvalOverride != "auto" && c.approvalOverride != "ask" && c.approvalOverride != "deny") {
+        c.approvalOverride = "inherit";
+    }
+    c.enabled = (q.value(14).toInt() != 0);
+    c.updatedAt = q.value(15).toString();
+    return c;
+}
+
+std::vector<McpServerConfig> Storage::listMcpServers(const QString& pluginIdFilter) const {
+    std::vector<McpServerConfig> out;
+    QSqlQuery q(db());
+    if (pluginIdFilter.isEmpty()) {
+        q.exec(R"(
+            SELECT id, COALESCE(plugin_id,''), plugin_server_key, name, transport, command_or_url,
+                   args, args_json, cwd, env_json, headers_json, source_url, install_dir,
+                   approval_override, enabled, updated_at
+            FROM mcp_servers ORDER BY name ASC
+        )");
+    } else {
+        q.prepare(R"(
+            SELECT id, COALESCE(plugin_id,''), plugin_server_key, name, transport, command_or_url,
+                   args, args_json, cwd, env_json, headers_json, source_url, install_dir,
+                   approval_override, enabled, updated_at
+            FROM mcp_servers WHERE plugin_id=? ORDER BY name ASC
+        )");
+        q.addBindValue(pluginIdFilter);
+        q.exec();
+    }
+    while (q.next()) out.push_back(readMcpServerRow(q));
+    return out;
+}
+
+std::optional<McpServerConfig> Storage::getMcpServer(const QString& id) const {
+    if (id.trimmed().isEmpty()) return std::nullopt;
+    QSqlQuery q(db());
+    q.prepare(R"(
+        SELECT id, COALESCE(plugin_id,''), plugin_server_key, name, transport, command_or_url,
+               args, args_json, cwd, env_json, headers_json, source_url, install_dir,
+               approval_override, enabled, updated_at
+        FROM mcp_servers WHERE id=?
+    )");
+    q.addBindValue(id);
+    if (!q.exec() || !q.next()) return std::nullopt;
+    return readMcpServerRow(q);
+}
+
+McpServerConfig Storage::saveMcpServer(McpServerConfig cfg) {
+    if (cfg.id.isEmpty()) cfg.id = generateId("mcp");
+    if (cfg.transport != "http") cfg.transport = "stdio";
+    if (cfg.approvalOverride != "auto" && cfg.approvalOverride != "ask" && cfg.approvalOverride != "deny") {
+        cfg.approvalOverride = "inherit";
+    }
+    cfg.updatedAt = utcNowIso();
+
+    QJsonArray al;
+    for (const QString& a : cfg.argsList) al.append(a);
+    const QString argsJson = QString::fromUtf8(QJsonDocument(al).toJson(QJsonDocument::Compact));
+    const QString encEnv = cfg.envJson.trimmed().isEmpty() ? QString() : protectSecret(cfg.envJson);
+    const QString encHdr = cfg.headersJson.trimmed().isEmpty() ? QString() : protectSecret(cfg.headersJson);
+
+    // Strictly ON CONFLICT(id) DO UPDATE to preserve CASCADE-linked mcp_cached_tools.user_safety_override!
+    QSqlQuery q(db());
+    q.prepare(R"(
+        INSERT INTO mcp_servers (
+            id, plugin_id, plugin_server_key, name, transport, command_or_url,
+            args, args_json, cwd, env_json, headers_json, source_url, install_dir,
+            approval_override, enabled, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            plugin_id=excluded.plugin_id,
+            plugin_server_key=excluded.plugin_server_key,
+            name=excluded.name,
+            transport=excluded.transport,
+            command_or_url=excluded.command_or_url,
+            args=excluded.args,
+            args_json=excluded.args_json,
+            cwd=excluded.cwd,
+            env_json=excluded.env_json,
+            headers_json=excluded.headers_json,
+            source_url=excluded.source_url,
+            install_dir=excluded.install_dir,
+            approval_override=excluded.approval_override,
+            enabled=excluded.enabled,
+            updated_at=excluded.updated_at
+    )");
+    q.addBindValue(nonNull(cfg.id));
+    if (cfg.pluginId.trimmed().isEmpty()) q.addBindValue(QVariant(QMetaType(QMetaType::QString)));
+    else q.addBindValue(cfg.pluginId.trimmed());
+    q.addBindValue(nonNull(cfg.pluginServerKey.trimmed()));
+    q.addBindValue(nonNull(cfg.name.trimmed()));
+    q.addBindValue(nonNull(cfg.transport));
+    q.addBindValue(nonNull(cfg.commandOrUrl.trimmed()));
+    q.addBindValue(nonNull(cfg.args));
+    q.addBindValue(argsJson);
+    q.addBindValue(nonNull(cfg.cwd.trimmed()));
+    q.addBindValue(nonNull(encEnv));
+    q.addBindValue(nonNull(encHdr));
+    q.addBindValue(nonNull(cfg.sourceUrl.trimmed()));
+    q.addBindValue(nonNull(cfg.installDir.trimmed()));
+    q.addBindValue(nonNull(cfg.approvalOverride));
+    q.addBindValue(cfg.enabled ? 1 : 0);
+    q.addBindValue(nonNull(cfg.updatedAt));
+    if (!q.exec()) {
+        lastError_ = "saveMcpServer: " + q.lastError().text();
+    } else if (cfg.pluginId.trimmed().isEmpty()) {
+        clearSyncTombstone("mcp", cfg.name.trimmed().toLower());
+    }
+    return cfg;
+}
+
+bool Storage::deleteMcpServer(const QString& id) {
+    QSqlQuery q(db());
+    q.prepare("DELETE FROM mcp_servers WHERE id=?");
+    q.addBindValue(nonNull(id));
+    return q.exec() && q.numRowsAffected() > 0;
+}
+
+std::vector<McpCachedTool> Storage::listMcpCachedTools(const QString& serverId) const {
+    std::vector<McpCachedTool> out;
+    QSqlQuery q(db());
+    const QString sql = R"(
+        SELECT t.server_id, t.tool_name, COALESCE(NULLIF(t.server_name,''), s.name),
+               t.qualified_name, t.description, t.input_schema_json,
+               t.server_hint_safety, t.user_safety_override,
+               COALESCE(s.plugin_id,''), COALESCE(p.slug,''), COALESCE(s.plugin_server_key,''),
+               COALESCE(p.trust_tier, 'untrusted')
+        FROM mcp_cached_tools t
+        JOIN mcp_servers s ON s.id = t.server_id
+        LEFT JOIN plugins p ON p.id = s.plugin_id
+    )";
+    if (serverId.trimmed().isEmpty()) {
+        q.exec(sql + " ORDER BY t.server_id ASC, t.tool_name ASC");
+    } else {
+        q.prepare(sql + " WHERE t.server_id=? ORDER BY t.tool_name ASC");
+        q.addBindValue(serverId);
+        q.exec();
+    }
+    while (q.next()) {
+        McpCachedTool t;
+        t.serverId = q.value(0).toString();
+        t.toolName = q.value(1).toString();
+        t.serverName = q.value(2).toString();
+        t.qualifiedName = q.value(3).toString();
+        t.description = q.value(4).toString();
+        t.inputSchema = parseObj(q.value(5).toString());
+        t.serverHintSafety = q.value(6).toString();
+        t.userSafetyOverride = q.value(7).toString();
+        t.pluginId = q.value(8).toString();
+        t.pluginSlug = q.value(9).toString();
+        t.serverKey = q.value(10).toString();
+        const QString trustTier = q.value(11).toString();
+
+        // Enforce 3-tier trust model: untrusted servers NEVER downgrade safety via self-reported readOnlyHint!
+        if (!t.userSafetyOverride.trimmed().isEmpty()) {
+            t.safetyLevel = t.userSafetyOverride.trimmed();
+        } else if (t.serverHintSafety == "high_risk") {
+            t.safetyLevel = "high_risk";
+        } else if (t.serverHintSafety == "readonly") {
+            const bool trusted = (trustTier == "builtin" || trustTier == "trusted_local");
+            t.safetyLevel = trusted ? "readonly" : "workspace_write";
+        } else {
+            t.safetyLevel = "workspace_write";
+        }
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+
+void Storage::saveMcpCachedToolsForServer(const QString& serverId, const std::vector<McpCachedTool>& tools) {
+    if (serverId.trimmed().isEmpty()) return;
+    runInTransaction([&]() {
+        // Preserve existing user_safety_override values across tools/list re-syncs!
+        QSet<QString> incomingNames;
+        for (const auto& t : tools) {
+            if (t.toolName.trimmed().isEmpty()) continue;
+            incomingNames.insert(t.toolName);
+            QSqlQuery up(db());
+            up.prepare(R"(
+                INSERT INTO mcp_cached_tools (
+                    server_id, tool_name, server_name, qualified_name, description,
+                    input_schema_json, server_hint_safety, user_safety_override
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(server_id, tool_name) DO UPDATE SET
+                    server_name=excluded.server_name,
+                    qualified_name=excluded.qualified_name,
+                    description=excluded.description,
+                    input_schema_json=excluded.input_schema_json,
+                    server_hint_safety=excluded.server_hint_safety,
+                    user_safety_override=CASE
+                        WHEN mcp_cached_tools.user_safety_override != '' THEN mcp_cached_tools.user_safety_override
+                        ELSE excluded.user_safety_override
+                    END
+            )");
+            up.addBindValue(nonNull(serverId));
+            up.addBindValue(nonNull(t.toolName));
+            up.addBindValue(nonNull(t.serverName));
+            up.addBindValue(nonNull(t.qualifiedName));
+            up.addBindValue(nonNull(t.description));
+            up.addBindValue(dumpObj(t.inputSchema));
+            const QString hint = t.serverHintSafety.isEmpty() ? t.safetyLevel : t.serverHintSafety;
+            up.addBindValue(nonNull(hint.isEmpty() ? QString("workspace_write") : hint));
+            up.addBindValue(nonNull(t.userSafetyOverride));
+            if (!up.exec()) return false;
+        }
+        // Delete only tools that no longer exist on the server
+        QSqlQuery sel(db());
+        sel.prepare("SELECT tool_name FROM mcp_cached_tools WHERE server_id=?");
+        sel.addBindValue(serverId);
+        if (sel.exec()) {
+            QStringList stale;
+            while (sel.next()) {
+                const QString tn = sel.value(0).toString();
+                if (!incomingNames.contains(tn)) stale << tn;
+            }
+            for (const QString& tn : stale) {
+                QSqlQuery del(db());
+                del.prepare("DELETE FROM mcp_cached_tools WHERE server_id=? AND tool_name=?");
+                del.addBindValue(serverId);
+                del.addBindValue(tn);
+                del.exec();
+            }
+        }
+        return true;
+    });
+}
+
+bool Storage::setMcpToolSafetyOverride(const QString& serverId, const QString& toolName, const QString& overrideLevel) {
+    QSqlQuery q(db());
+    q.prepare("UPDATE mcp_cached_tools SET user_safety_override=? WHERE server_id=? AND tool_name=?");
+    q.addBindValue(nonNull(overrideLevel.trimmed()));
+    q.addBindValue(nonNull(serverId));
+    q.addBindValue(nonNull(toolName));
+    return q.exec() && q.numRowsAffected() > 0;
+}
+
+void Storage::deleteMcpCachedToolsForServer(const QString& serverId) {
+    QSqlQuery q(db());
+    q.prepare("DELETE FROM mcp_cached_tools WHERE server_id=?");
+    q.addBindValue(nonNull(serverId));
+    q.exec();
+}
+
+// ==================== Skill Policies ====================
+
+std::vector<SkillPolicyRecord> Storage::listSkillPolicies() const {
+    std::vector<SkillPolicyRecord> out;
+    QSqlQuery q(db());
+    q.exec("SELECT skill_key, COALESCE(plugin_id,''), enabled, updated_at FROM skill_policies");
+    while (q.next()) {
+        SkillPolicyRecord r;
+        r.skillKey = q.value(0).toString();
+        r.pluginId = q.value(1).toString();
+        r.enabled = (q.value(2).toInt() != 0);
+        r.updatedAt = q.value(3).toString();
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+std::optional<SkillPolicyRecord> Storage::getSkillPolicy(const QString& skillKey) const {
+    QSqlQuery q(db());
+    q.prepare("SELECT skill_key, COALESCE(plugin_id,''), enabled, updated_at FROM skill_policies WHERE skill_key=?");
+    q.addBindValue(skillKey);
+    if (!q.exec() || !q.next()) return std::nullopt;
+    SkillPolicyRecord r;
+    r.skillKey = q.value(0).toString();
+    r.pluginId = q.value(1).toString();
+    r.enabled = (q.value(2).toInt() != 0);
+    r.updatedAt = q.value(3).toString();
+    return r;
+}
+
+void Storage::saveSkillPolicy(const SkillPolicyRecord& rec) {
+    if (rec.skillKey.trimmed().isEmpty()) return;
+    QSqlQuery q(db());
+    q.prepare(R"(
+        INSERT INTO skill_policies (skill_key, plugin_id, enabled, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(skill_key) DO UPDATE SET
+            plugin_id=excluded.plugin_id,
+            enabled=excluded.enabled,
+            updated_at=excluded.updated_at
+    )");
+    q.addBindValue(nonNull(rec.skillKey.trimmed()));
+    if (rec.pluginId.trimmed().isEmpty()) q.addBindValue(QVariant(QMetaType(QMetaType::QString)));
+    else q.addBindValue(rec.pluginId.trimmed());
+    q.addBindValue(rec.enabled ? 1 : 0);
+    q.addBindValue(utcNowIso());
+    q.exec();
+}
+
+// ==================== Local Runtime Overrides (Never Synced) ====================
+
+std::vector<LocalRuntimeOverride> Storage::listLocalRuntimeOverrides() const {
+    std::vector<LocalRuntimeOverride> out;
+    QSqlQuery q(db());
+    q.exec("SELECT scope_key, command_override, cwd_override, updated_at FROM local_runtime_overrides");
+    while (q.next()) {
+        LocalRuntimeOverride r;
+        r.scopeKey = q.value(0).toString();
+        r.commandOverride = q.value(1).toString();
+        r.cwdOverride = q.value(2).toString();
+        r.updatedAt = q.value(3).toString();
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+std::optional<LocalRuntimeOverride> Storage::getLocalRuntimeOverride(const QString& scopeKey) const {
+    if (scopeKey.trimmed().isEmpty()) return std::nullopt;
+    QSqlQuery q(db());
+    q.prepare("SELECT scope_key, command_override, cwd_override, updated_at FROM local_runtime_overrides WHERE scope_key=?");
+    q.addBindValue(scopeKey.trimmed());
+    if (!q.exec() || !q.next()) return std::nullopt;
+    LocalRuntimeOverride r;
+    r.scopeKey = q.value(0).toString();
+    r.commandOverride = q.value(1).toString();
+    r.cwdOverride = q.value(2).toString();
+    r.updatedAt = q.value(3).toString();
+    return r;
+}
+
+void Storage::saveLocalRuntimeOverride(const LocalRuntimeOverride& rec) {
+    if (rec.scopeKey.trimmed().isEmpty()) return;
+    QSqlQuery q(db());
+    q.prepare(R"(
+        INSERT INTO local_runtime_overrides (scope_key, command_override, cwd_override, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(scope_key) DO UPDATE SET
+            command_override=excluded.command_override,
+            cwd_override=excluded.cwd_override,
+            updated_at=excluded.updated_at
+    )");
+    q.addBindValue(nonNull(rec.scopeKey.trimmed()));
+    q.addBindValue(nonNull(rec.commandOverride.trimmed()));
+    q.addBindValue(nonNull(rec.cwdOverride.trimmed()));
+    q.addBindValue(utcNowIso());
+    q.exec();
+}
+
+bool Storage::deleteLocalRuntimeOverride(const QString& scopeKey) {
+    QSqlQuery q(db());
+    q.prepare("DELETE FROM local_runtime_overrides WHERE scope_key=?");
+    q.addBindValue(nonNull(scopeKey.trimmed()));
+    return q.exec() && q.numRowsAffected() > 0;
+}
+
+// ==================== CloudSync v3 Tombstones ====================
+
+std::vector<SyncTombstone> Storage::listSyncTombstones() const {
+    std::vector<SyncTombstone> out;
+    QSqlQuery q(db());
+    q.exec("SELECT entity_kind, entity_key, deleted_rev, deleted_at FROM sync_tombstones");
+    while (q.next()) {
+        SyncTombstone t;
+        t.entityKind = q.value(0).toString();
+        t.entityKey = q.value(1).toString();
+        t.deletedRev = q.value(2).toInt();
+        t.deletedAt = q.value(3).toString();
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+
+void Storage::upsertSyncTombstone(const QString& entityKind, const QString& entityKey, int deletedRev, const QString& deletedAt) {
+    if (entityKind.trimmed().isEmpty() || entityKey.trimmed().isEmpty()) return;
+    const QString ts = deletedAt.trimmed().isEmpty() ? utcNowIso() : deletedAt.trimmed();
+    QSqlQuery q(db());
+    q.prepare(R"(
+        INSERT INTO sync_tombstones (entity_kind, entity_key, deleted_rev, deleted_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(entity_kind, entity_key) DO UPDATE SET
+            deleted_rev=MAX(sync_tombstones.deleted_rev, excluded.deleted_rev),
+            deleted_at=CASE WHEN excluded.deleted_at > sync_tombstones.deleted_at THEN excluded.deleted_at ELSE sync_tombstones.deleted_at END
+    )");
+    q.addBindValue(nonNull(entityKind.trimmed()));
+    q.addBindValue(nonNull(entityKey.trimmed()));
+    q.addBindValue(deletedRev);
+    q.addBindValue(ts);
+    q.exec();
+}
+
+void Storage::clearSyncTombstone(const QString& entityKind, const QString& entityKey) {
+    if (entityKind.trimmed().isEmpty() || entityKey.trimmed().isEmpty()) return;
+    QSqlQuery q(db());
+    q.prepare("DELETE FROM sync_tombstones WHERE entity_kind=? AND entity_key=?");
+    q.addBindValue(entityKind.trimmed());
+    q.addBindValue(entityKey.trimmed());
+    q.exec();
+}
+
+void Storage::pruneExpiredTombstones(int maxAgeDays) {
+    const QString cutoff = QDateTime::currentDateTimeUtc().addDays(-qMax(1, maxAgeDays)).toString(Qt::ISODate);
+    QSqlQuery q(db());
+    q.prepare("DELETE FROM sync_tombstones WHERE deleted_at != '' AND deleted_at < ?");
+    q.addBindValue(cutoff);
+    q.exec();
 }
 
 } // namespace af

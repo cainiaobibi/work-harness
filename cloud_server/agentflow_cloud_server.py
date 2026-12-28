@@ -44,9 +44,18 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # Keys strictly forbidden from ever being stored in cloud snapshots (defense-in-depth)
 FORBIDDEN_SECRET_KEYS = {
     "apikey", "api_key", "envjson", "env_json", "headersjson", "headers_json",
+    "secretconfigjson", "secret_config_json", "trusttier", "trust_tier",
+    "approvedfingerprint", "approved_fingerprint",
     "web_search_tavily_key", "web_search_serper_key", "web_search_brave_key",
     "cloud_access_token", "cloud_refresh_token", "password", "password_hash",
-    "authorization", "x-api-key", "x_api_key", "proxy-authorization",
+    "authorization", "x-api-key", "x_api_key", "proxy-authorization", "credentials", "credential", "cookie",
+}
+SAFE_KEY_WHITELIST = {
+    "maxtokens", "max_tokens", "contextwindowtokens", "context_window_tokens",
+    "tokensin", "tokens_in", "tokensout", "tokens_out", "zerosecretpolicy",
+    "pluginworkflowkey", "plugin_workflow_key", "pluginserverkey", "plugin_server_key",
+    "serverkey", "server_key", "skillkey", "skill_key", "scopekey", "scope_key",
+    "entitykey", "entity_key", "key",
 }
 
 
@@ -89,7 +98,18 @@ def sanitize_payload_recursive(obj: Any, stripped_counter: list[int]) -> Any:
         clean: dict[str, Any] = {}
         for k, v in obj.items():
             kl = str(k).strip().lower()
-            if kl in FORBIDDEN_SECRET_KEYS or kl.endswith("_api_key") or kl.endswith("_secret"):
+            if (
+                kl in FORBIDDEN_SECRET_KEYS
+                or kl.endswith("_api_key")
+                or kl.endswith("_secret")
+                or kl.endswith("_token")
+                or kl.endswith("_password")
+                or "private_key" in kl
+                or (
+                    kl not in SAFE_KEY_WHITELIST
+                    and any(tok in kl for tok in ("secret", "password", "passwd", "bearer", "passphrase", "apikey"))
+                )
+            ):
                 if v not in (None, "", {}):
                     stripped_counter[0] += 1
                 continue
@@ -114,7 +134,7 @@ def sanitize_payload_recursive(obj: Any, stripped_counter: list[int]) -> Any:
         return clean
     if isinstance(obj, list):
         return [sanitize_payload_recursive(x, stripped_counter) for x in obj]
-    if isinstance(obj, str) and obj.startswith("dpapi:"):
+    if isinstance(obj, str) and "dpapi:" in obj:
         stripped_counter[0] += 1
         return ""
     return obj
@@ -122,6 +142,7 @@ def sanitize_payload_recursive(obj: Any, stripped_counter: list[int]) -> Any:
 
 def compute_snapshot_counts(payload: dict[str, Any]) -> dict[str, int]:
     return {
+        "plugins": len(payload.get("plugins", [])) if isinstance(payload.get("plugins"), list) else 0,
         "workflows": len(payload.get("workflows", [])) if isinstance(payload.get("workflows"), list) else 0,
         "blueprints": len(payload.get("blueprints", [])) if isinstance(payload.get("blueprints"), list) else 0,
         "customTools": len(payload.get("customTools", [])) if isinstance(payload.get("customTools"), list) else 0,

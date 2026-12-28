@@ -26,7 +26,7 @@ public:
                  const std::vector<ThreadRecord>& allThreads,
                  const QString& activeThreadId);
     void setBridgeStatus(bool listening, int port);
-    void setActiveNavPage(const QString& page); // "chat" | "agents" | "tools"
+    void setActiveNavPage(const QString& page); // "chat" | "agents" | "tools" | "plugins"
     void setCloudAccountSummary(bool loggedIn, const QString& displayName, const QString& subtitle);
 
     // Expose top bar rect for Win32 HTCAPTION dragging
@@ -40,6 +40,7 @@ signals:
     void newProjectRequested();
     void workflowsMenuRequested(QWidget* anchorBtn);
     void openToolLibraryRequested();
+    void openPluginsRequested();
     void openEngineDialogRequested();
     void openCloudAccountRequested();
     void threadSelected(const QString& threadId);
@@ -70,6 +71,7 @@ private:
     QPushButton* newThreadBtn_ = nullptr;
     QPushButton* workflowsBtn_ = nullptr;
     QPushButton* toolLibraryBtn_ = nullptr;
+    QPushButton* pluginsBtn_ = nullptr;
     QPushButton* engineBtn_ = nullptr;
     QString activeNavPage_ = "chat";
 

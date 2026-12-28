@@ -241,6 +241,8 @@ private:
     CloudSyncClient* cloud_ = nullptr;
     QVBoxLayout* rootLay_ = nullptr;
     QWidget* bodyHost_ = nullptr;
+    QString pendingToast_;
+    bool pendingToastIsError_ = false;
     bool syncedOrChanged_ = false;
 };
 

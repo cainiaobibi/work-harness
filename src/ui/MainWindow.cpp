@@ -2,6 +2,7 @@
 #include "core/ExtensionInstaller.h"
 #include "core/McpClient.h"
 #include "core/PluginExporter.h"
+#include "core/PluginManager.h"
 #include "core/Templates.h"
 #include "core/ToolLibrary.h"
 #include "ui/CleanMenu.h"
@@ -115,6 +116,8 @@ MainWindow::MainWindow(const QString& dataDir, QWidget* parent)
     mainViewStack_->addWidget(agentStore_);
     toolLibrary_ = new ToolLibraryPage(storage_.get(), llmClient_, dataDir_, mainViewStack_);
     mainViewStack_->addWidget(toolLibrary_);
+    pluginsPage_ = new PluginsPage(storage_.get(), dataDir_, mainViewStack_);
+    mainViewStack_->addWidget(pluginsPage_);
     mainViewStack_->setCurrentWidget(contentSplitter_);
     rl->addWidget(mainViewStack_, 1);
 
@@ -508,6 +511,7 @@ void MainWindow::setDarkMode(bool dark) {
     if (workbench_) workbench_->setTheme(theme_);
     if (agentStore_) agentStore_->setTheme(theme_);
     if (toolLibrary_) toolLibrary_->setTheme(theme_);
+    if (pluginsPage_) pluginsPage_->setTheme(theme_);
 }
 
 void MainWindow::setAgentStoreOpen(bool open) {
@@ -534,6 +538,25 @@ void MainWindow::setToolLibraryOpen(bool open) {
         toolLibrary_->refreshLibrary();
         mainViewStack_->setCurrentWidget(toolLibrary_);
         if (sidebar_) sidebar_->setActiveNavPage("tools");
+    } else {
+        mainViewStack_->setCurrentWidget(contentSplitter_);
+        if (sidebar_) sidebar_->setActiveNavPage("chat");
+    }
+    updateThreadBreadcrumb();
+    applyChromeTheme();
+}
+
+void MainWindow::setPluginsPageOpen(bool open, const QString& focusPluginId) {
+    if (!mainViewStack_ || !pluginsPage_ || !contentSplitter_) return;
+    if (open) {
+        if (dirty_) saveCurrentWorkflow(true);
+        pluginsPage_->setWorkspaceRoot(resolveEffectiveWorkspace());
+        pluginsPage_->refreshPlugins();
+        mainViewStack_->setCurrentWidget(pluginsPage_);
+        if (sidebar_) sidebar_->setActiveNavPage("plugins");
+        if (!focusPluginId.trimmed().isEmpty()) {
+            pluginsPage_->openPluginDetailById(focusPluginId);
+        }
     } else {
         mainViewStack_->setCurrentWidget(contentSplitter_);
         if (sidebar_) sidebar_->setActiveNavPage("chat");
@@ -611,12 +634,16 @@ void MainWindow::updateThreadBreadcrumb() {
     if (breadcrumbLbl_) {
         const bool inStore = (mainViewStack_ && mainViewStack_->currentWidget() == agentStore_);
         const bool inToolLib = (mainViewStack_ && mainViewStack_->currentWidget() == toolLibrary_);
+        const bool inPlugins = (mainViewStack_ && mainViewStack_->currentWidget() == pluginsPage_);
         if (inStore) {
             breadcrumbLbl_->setText("智能体库  /  专家商店与个人智能体");
             breadcrumbLbl_->setToolTip("挑选、管理、新建或召唤专家智能体");
         } else if (inToolLib) {
-            breadcrumbLbl_->setText("工具库  /  独立按需自查工具管理");
+            breadcrumbLbl_->setText("工具库");
             breadcrumbLbl_->setToolTip("集中管理内置工具、自定义 CLI/HTTP 工具、MCP 与 Skill（无需装载，智能体运行时自主查询激活）");
+        } else if (inPlugins) {
+            breadcrumbLbl_->setText("插件");
+            breadcrumbLbl_->setToolTip("安装、配置、信任与管理领域插件套装（包含本地知识库 MCP、Skill 与专属智能体画布）");
         } else {
             breadcrumbLbl_->setText(QString("%1  /  %2").arg(activeProject_.name, activeThread_.title));
             const QString ws = resolveEffectiveWorkspace();
@@ -1297,7 +1324,7 @@ void MainWindow::showComposerPlusMenu(QWidget* anchor) {
 
     // 5. 独立工具库 (no per-chat mounting — agents query & activate on demand; open Tool Library to manage!)
     const auto tlSummary = ToolLibrary::summarize(storage_.get(), ws, dataDir_);
-    QAction* openToolLibAct = menu.addAction(renderVectorIcon(IconId::Wrench, theme_.inkSecondary, 14), "工具库（按需自查 · 管理）…");
+    QAction* openToolLibAct = menu.addAction(renderVectorIcon(IconId::Wrench, theme_.inkSecondary, 14), "工具库…");
     CleanMenu::setShortcutHint(openToolLibAct, QString("%1 项").arg(tlSummary.enabledExecutable));
     connect(openToolLibAct, &QAction::triggered, this, &MainWindow::openToolLibrary);
 
@@ -1566,40 +1593,40 @@ void MainWindow::showRunModeMenu(QWidget* anchor) {
             storage_->saveThread(activeThread_);
             syncSummaries();
         });
-        menu.addSeparator();
-    } else {
-        menu.addSeparator();
-        // Default Codex Agent permissions, workspace & foundational tools
-        menu.addSectionTitle("工具权限");
-        auto addPolicy = [&](const QString& key, const QString& label, const QString& hint) {
-            QAction* act = menu.addAction(renderVectorIcon(IconId::Shield, theme_.inkSecondary, 14), label);
-            act->setCheckable(true);
-            act->setChecked(toolApprovalPolicy_ == key);
-            CleanMenu::setShortcutHint(act, hint);
-            connect(act, &QAction::triggered, this, [this, key]() {
-                toolApprovalPolicy_ = key;
-                saveDefaultAgentSettings();
-                syncSummaries();
-            });
-        };
-        addPolicy("auto", "自动放行", "区内读写");
-        addPolicy("ask", "严格审批", "写前确认");
-        addPolicy("readonly", "只读探索", "仅读搜");
+    }
+    menu.addSeparator();
+    // Permissions, workspace & tool library (available for BOTH Default Agent and custom workflows!)
+    menu.addSectionTitle("工具权限");
+    auto addPolicy = [&](const QString& key, const QString& label, const QString& hint) {
+        QAction* act = menu.addAction(renderVectorIcon(IconId::Shield, theme_.inkSecondary, 14), label);
+        act->setCheckable(true);
+        act->setChecked(toolApprovalPolicy_ == key);
+        CleanMenu::setShortcutHint(act, hint);
+        connect(act, &QAction::triggered, this, [this, key]() {
+            toolApprovalPolicy_ = key;
+            saveDefaultAgentSettings();
+            syncSummaries();
+        });
+    };
+    addPolicy("auto", "自动放行", "区内读写");
+    addPolicy("ask", "严格审批", "写前确认");
+    addPolicy("readonly", "只读探索", "仅读搜");
 
-        menu.addSeparator();
-        const QString ws = resolveEffectiveWorkspace();
-        QString wsShort = QFileInfo(ws).fileName();
-        if (wsShort.isEmpty()) wsShort = ws;
-        if (wsShort.size() > 14) wsShort = wsShort.left(14) + "…";
-        QAction* wsAct = menu.addAction(renderVectorIcon(IconId::Folder, theme_.inkSecondary, 14), "工作目录…");
-        CleanMenu::setShortcutHint(wsAct, wsShort);
-        connect(wsAct, &QAction::triggered, this, [this]() { chooseProjectWorkspace(activeProject_.id); });
+    menu.addSeparator();
+    const QString ws = resolveEffectiveWorkspace();
+    QString wsShort = QFileInfo(ws).fileName();
+    if (wsShort.isEmpty()) wsShort = ws;
+    if (wsShort.size() > 14) wsShort = wsShort.left(14) + "…";
+    QAction* wsAct = menu.addAction(renderVectorIcon(IconId::Folder, theme_.inkSecondary, 14), "工作目录…");
+    CleanMenu::setShortcutHint(wsAct, wsShort);
+    connect(wsAct, &QAction::triggered, this, [this]() { chooseProjectWorkspace(activeProject_.id); });
 
-        const auto tlSum = ToolLibrary::summarize(storage_.get(), ws, dataDir_);
-        QAction* tlAct = menu.addAction(renderVectorIcon(IconId::Wrench, theme_.inkSecondary, 14), "打开独立工具库…");
-        CleanMenu::setShortcutHint(tlAct, QString("%1 可用·按需自查").arg(tlSum.enabledExecutable));
-        connect(tlAct, &QAction::triggered, this, &MainWindow::openToolLibrary);
+    const auto tlSum = ToolLibrary::summarize(storage_.get(), ws, dataDir_);
+    QAction* tlAct = menu.addAction(renderVectorIcon(IconId::Wrench, theme_.inkSecondary, 14), "工具库与插件…");
+    CleanMenu::setShortcutHint(tlAct, QString("%1 可用·按需自查").arg(tlSum.enabledExecutable));
+    connect(tlAct, &QAction::triggered, this, &MainWindow::openToolLibrary);
 
+    if (activeThread_.workflowId.isEmpty()) {
         auto* ctxSub = menu.addCleanMenu("上下文预算", renderVectorIcon(IconId::Layers, theme_.inkSecondary, 14));
         CleanMenu::setShortcutHint(ctxSub->menuAction(), QString("%1K").arg(contextWindowTokens_ / 1000));
         ctxSub->setMinCardWidth(240);
@@ -2058,7 +2085,12 @@ void MainWindow::executeWorkflowLoop(const QString& fullInput, const QString& pr
                                        : QString("【本会话前序对话历史】\n%1\n\n【当前用户新指令】\n%2").arg(priorHistoryTranscript, fullInput);
     QJsonObject inp{{"text", contextualText}, {"latest_user_message", fullInput}};
     if (!priorHistoryTranscript.trimmed().isEmpty()) inp.insert("history", priorHistoryTranscript);
-    engine_->startRun(currentWorkflow_, mode, inp, 0);
+    ExecutionRunEnv runEnv;
+    runEnv.workspacePath = resolveEffectiveWorkspace();
+    runEnv.dataDir = dataDir_;
+    runEnv.approvalPolicy = toolApprovalPolicy_;
+    runEnv.threadId = activeThread_.id;
+    engine_->startRun(currentWorkflow_, mode, inp, 200, runEnv);
 }
 
 void MainWindow::stopAllExecution() {
@@ -2092,6 +2124,7 @@ void MainWindow::wireAllSignals() {
         openAgentLibrary();
     });
     connect(sidebar_, &SidebarPanel::openToolLibraryRequested, this, &MainWindow::openToolLibrary);
+    connect(sidebar_, &SidebarPanel::openPluginsRequested, this, [this]() { openPluginsPage(); });
     connect(sidebar_, &SidebarPanel::openEngineDialogRequested, this, &MainWindow::openAiEngineDialog);
     connect(sidebar_, &SidebarPanel::openCloudAccountRequested, this, &MainWindow::openCloudAccountDialog);
     connect(sidebar_, &SidebarPanel::threadSelected, this, [this](const QString& tid) {
@@ -2371,8 +2404,12 @@ void MainWindow::wireAllSignals() {
 
     // Standalone Tool Library page signals
     connect(toolLibrary_, &ToolLibraryPage::backToChatRequested, this, [this]() { setToolLibraryOpen(false); });
+    connect(toolLibrary_, &ToolLibraryPage::openPluginsPageRequested, this, [this](const QString& pluginId) {
+        setPluginsPageOpen(true, pluginId);
+    });
     connect(toolLibrary_, &ToolLibraryPage::libraryPolicyChanged, this, [this]() {
         reloadDisabledToolsFromLibrary();
+        if (pluginsPage_) pluginsPage_->refreshPlugins();
         syncSummaries();
         scheduleCloudAutoSync();
     });
@@ -2380,6 +2417,36 @@ void MainWindow::wireAllSignals() {
         toolApprovalPolicy_ = policy;
         saveDefaultAgentSettings();
         syncSummaries();
+    });
+
+    // Standalone Plugins Directory page signals
+    connect(pluginsPage_, &PluginsPage::backToChatRequested, this, [this]() { setPluginsPageOpen(false); });
+    connect(pluginsPage_, &PluginsPage::pluginsChanged, this, [this]() {
+        reloadDisabledToolsFromLibrary();
+        if (toolLibrary_) toolLibrary_->refreshLibrary();
+        if (agentStore_) agentStore_->refreshStore(activeThread_.workflowId);
+        syncSummaries();
+        scheduleCloudAutoSync();
+    });
+    connect(pluginsPage_, &PluginsPage::openWorkflowCanvasRequested, this, [this](const QString& wfId) {
+        setPluginsPageOpen(false);
+        if (wfId.isEmpty() || wfId == "builtin_default_agent") {
+            loadDefaultAgentCanvas();
+        } else {
+            loadWorkflow(wfId);
+        }
+        setCanvasOpen(true);
+    });
+    connect(pluginsPage_, &PluginsPage::summonWorkflowRequested, this, [this](const QString& wfId, const QString& prefillPrompt) {
+        setPluginsPageOpen(false);
+        if (wfId.isEmpty() || wfId == "builtin_default_agent") {
+            createThreadForAgent({}, "新对话", "sandbox", false);
+        } else if (const auto wfOpt = storage_->getWorkflow(wfId)) {
+            createThreadForAgent(wfOpt->id, wfOpt->name, "sandbox", true);
+        }
+        if (!prefillPrompt.trimmed().isEmpty()) {
+            threadPane_->setComposerDraftText(prefillPrompt);
+        }
     });
 
     // Workbench Pane (Pure Visual Agent Canvas)
@@ -2484,7 +2551,8 @@ void MainWindow::wireAllSignals() {
     connect(engine_, &ExecutionEngine::runFinished, this, [this](const QString& rid, const QString& status, const QString& err, const QJsonObject& finalOut) {
         pendingGatePayload_.reset();
         pendingGateSince_ = {};
-        QString deliverable = finalOut.value("deliverable").toString();
+        QString deliverable = finalOut.value("final_deliverable").toString();
+        if (deliverable.trimmed().isEmpty()) deliverable = finalOut.value("deliverable").toString();
         if (deliverable.trimmed().isEmpty()) deliverable = finalOut.value("text").toString();
         if (deliverable.trimmed().isEmpty() && !activeSteps_.empty()) {
             for (int i = static_cast<int>(activeSteps_.size()) - 1; i >= 0; --i) {
@@ -2502,7 +2570,8 @@ void MainWindow::wireAllSignals() {
             });
         }
         ThreadMessage aMsg;
-        aMsg.threadId = activeThread_.id;
+        const QString boundTid = engine_->runThreadId().trimmed().isEmpty() ? activeThread_.id : engine_->runThreadId();
+        aMsg.threadId = boundTid;
         aMsg.role = "assistant";
         aMsg.kind = "run";
         aMsg.content = err.isEmpty() ? deliverable : err;
@@ -2576,9 +2645,10 @@ void MainWindow::wireLocalBridge() {
             if (body.contains("darkMode")) setDarkMode(body.value("darkMode").toBool());
             if (body.contains("view")) {
                 const QString v = body.value("view").toString().trimmed().toLower();
-                if (v == "agent_store") { setToolLibraryOpen(false); setAgentStoreOpen(true); }
-                else if (v == "tool_library") { setAgentStoreOpen(false); setToolLibraryOpen(true); }
-                else if (v == "chat") { setAgentStoreOpen(false); setToolLibraryOpen(false); }
+                if (v == "agent_store") { setToolLibraryOpen(false); setPluginsPageOpen(false); setAgentStoreOpen(true); }
+                else if (v == "tool_library") { setAgentStoreOpen(false); setPluginsPageOpen(false); setToolLibraryOpen(true); }
+                else if (v == "plugins") { setAgentStoreOpen(false); setToolLibraryOpen(false); setPluginsPageOpen(true, body.value("pluginId").toString()); }
+                else if (v == "chat") { setAgentStoreOpen(false); setToolLibraryOpen(false); setPluginsPageOpen(false); }
             }
             if (body.contains("canvasOpen")) setCanvasOpen(body.value("canvasOpen").toBool());
             if (body.contains("filesOpen")) setFilesOpen(body.value("filesOpen").toBool());
@@ -3996,10 +4066,162 @@ void MainWindow::wireLocalBridge() {
                 QString err;
                 const bool ok = ExtensionInstaller::uninstallSkill(dataDir_, p, &err);
                 if (ok && toolLibrary_) toolLibrary_->refreshLibrary();
+                if (ok && pluginsPage_) pluginsPage_->refreshPlugins();
                 respond(ok ? 200 : 400, {{"ok", ok}, {"error", err}});
                 return;
             }
             respond(400, {{"ok", false}, {"error", "action must be list|list_tools|save|toggle|delete|sync_tools|install_github|install_json|install_local|uninstall_skill"}});
+            return;
+        }
+
+        // 13b. First-Class Plugin Manager (list | inspect | install_local | toggle | trust | configure | reload | uninstall)
+        if (method == "GET" && path == "/api/plugins") {
+            QJsonArray arr;
+            for (const auto& p : storage_->listPlugins()) {
+                const auto st = PluginManager::computeStats(storage_.get(), p, dataDir_);
+                arr.append(QJsonObject{
+                    {"id", p.id}, {"slug", p.slug}, {"name", p.name}, {"version", p.version},
+                    {"description", p.description}, {"author", p.author}, {"category", p.category},
+                    {"installMode", p.installMode}, {"trustTier", p.trustTier},
+                    {"installDir", p.installDir}, {"sourceUrl", p.sourceUrl},
+                    {"enabled", p.enabled}, {"hasSecrets", !p.secretConfigJson.trimmed().isEmpty()},
+                    {"mcpCount", st.mcpCount}, {"mcpToolCount", st.mcpToolCount},
+                    {"skillCount", st.skillCount}, {"workflowCount", st.workflowCount},
+                    {"installedAt", p.installedAt}, {"updatedAt", p.updatedAt}
+                });
+            }
+            respond(200, {{"ok", true}, {"plugins", arr}});
+            return;
+        }
+        if (method == "POST" && path == "/api/plugins") {
+            const QString act = body.value("action").toString("list").trimmed().toLower();
+            if (act == "list") {
+                QJsonArray arr;
+                for (const auto& p : storage_->listPlugins()) {
+                    const auto st = PluginManager::computeStats(storage_.get(), p, dataDir_);
+                    arr.append(QJsonObject{
+                        {"id", p.id}, {"slug", p.slug}, {"name", p.name}, {"version", p.version},
+                        {"installMode", p.installMode}, {"trustTier", p.trustTier}, {"enabled", p.enabled},
+                        {"mcpCount", st.mcpCount}, {"mcpToolCount", st.mcpToolCount},
+                        {"skillCount", st.skillCount}, {"workflowCount", st.workflowCount}
+                    });
+                }
+                respond(200, {{"ok", true}, {"plugins", arr}});
+                return;
+            }
+            if (act == "inspect") {
+                const QString dir = body.value("path").toString().trimmed();
+                const auto insp = PluginManager::inspectDirectory(dir, dir);
+                respond(insp.ok ? 200 : 400, {
+                    {"ok", insp.ok}, {"error", insp.error}, {"slug", insp.slug}, {"displayName", insp.displayName},
+                    {"version", insp.version}, {"requiresWorkspaceCode", insp.requiresWorkspaceCode},
+                    {"mcpCount", static_cast<int>(insp.mcpServers.size())},
+                    {"skillCount", static_cast<int>(insp.skills.size())},
+                    {"workflowCount", static_cast<int>(insp.workflows.size())},
+                    {"warnings", QJsonArray::fromStringList(insp.warnings)}
+                });
+                return;
+            }
+            if (act == "install_local") {
+                const QString dir = body.value("path").toString().trimmed();
+                const QString mode = body.value("installMode").toString("linked").trimmed().toLower();
+                const QString trust = body.value("trustTier").toString("untrusted").trimmed().toLower();
+                const QString cfgJson = body.value("configJson").toString("{}");
+                const auto insp = PluginManager::inspectDirectory(dir, dir);
+                if (!insp.ok) { respond(400, {{"ok", false}, {"error", insp.error}}); return; }
+                const auto res = PluginManager::installPlugin(storage_.get(), dataDir_, insp, mode, trust, cfgJson);
+                if (!res.ok) { respond(400, {{"ok", false}, {"error", res.error}}); return; }
+                if (toolLibrary_) toolLibrary_->refreshLibrary();
+                if (pluginsPage_) pluginsPage_->refreshPlugins();
+                if (agentStore_) agentStore_->refreshStore(activeThread_.workflowId);
+                const bool doSync = body.value("syncTools").toBool(true);
+                const auto srvs = storage_->listMcpServers(res.plugin.id);
+                if (!doSync || srvs.empty()) {
+                    respond(200, {
+                        {"ok", true}, {"pluginId", res.plugin.id}, {"slug", res.plugin.slug}, {"name", res.plugin.name},
+                        {"installedMcpCount", res.installedMcpCount}, {"installedSkillCount", res.installedSkillCount},
+                        {"installedWorkflowCount", res.installedWorkflowCount}, {"warnings", QJsonArray::fromStringList(res.warnings)}
+                    });
+                    return;
+                }
+                auto rem = std::make_shared<int>(static_cast<int>(srvs.size()));
+                auto syncResults = std::make_shared<QJsonArray>();
+                const QString ws = resolveEffectiveWorkspace();
+                for (const auto& s : srvs) {
+                    McpClientManager::instance().syncServerTools(storage_.get(), s, [this, respond, rem, syncResults, res](McpSyncResult r) {
+                        syncResults->append(QJsonObject{{"serverId", r.serverId}, {"serverName", r.serverName}, {"ok", r.ok}, {"toolCount", r.toolCount}, {"error", r.error}});
+                        --(*rem);
+                        if (*rem <= 0) {
+                            if (toolLibrary_) toolLibrary_->refreshLibrary();
+                            respond(200, {
+                                {"ok", true}, {"pluginId", res.plugin.id}, {"slug", res.plugin.slug}, {"name", res.plugin.name},
+                                {"installedMcpCount", res.installedMcpCount}, {"installedSkillCount", res.installedSkillCount},
+                                {"installedWorkflowCount", res.installedWorkflowCount}, {"syncResults", *syncResults},
+                                {"warnings", QJsonArray::fromStringList(res.warnings)}
+                            });
+                        }
+                    }, 45000, ws, dataDir_);
+                }
+                return;
+            }
+            if (act == "toggle") {
+                const QString pid = body.value("id").toString().trimmed();
+                const bool en = body.value("enabled").toBool(true);
+                QString err;
+                const bool ok = PluginManager::togglePlugin(storage_.get(), pid, en, &err);
+                if (ok && toolLibrary_) toolLibrary_->refreshLibrary();
+                if (ok && pluginsPage_) pluginsPage_->refreshPlugins();
+                respond(ok ? 200 : 400, {{"ok", ok}, {"error", err}});
+                return;
+            }
+            if (act == "trust") {
+                const QString pid = body.value("id").toString().trimmed();
+                QString err;
+                const bool ok = PluginManager::trustPlugin(storage_.get(), pid, &err);
+                if (ok && toolLibrary_) toolLibrary_->refreshLibrary();
+                if (ok && pluginsPage_) pluginsPage_->refreshPlugins();
+                respond(ok ? 200 : 400, {{"ok", ok}, {"error", err}});
+                return;
+            }
+            if (act == "reload") {
+                const QString pid = body.value("id").toString().trimmed();
+                const bool approve = body.value("approveNewFingerprint").toBool(false);
+                const auto res = PluginManager::reloadPlugin(storage_.get(), dataDir_, pid, approve);
+                if (res.ok && toolLibrary_) toolLibrary_->refreshLibrary();
+                if (res.ok && pluginsPage_) pluginsPage_->refreshPlugins();
+                if (res.ok && agentStore_) agentStore_->refreshStore(activeThread_.workflowId);
+                respond(res.ok ? 200 : 400, {{"ok", res.ok}, {"error", res.error}, {"warnings", QJsonArray::fromStringList(res.warnings)}});
+                return;
+            }
+            if (act == "configure") {
+                const QString pid = body.value("id").toString().trimmed();
+                const QString cfgJson = body.value("configJson").toString("{}");
+                const QString secJson = body.value("secretConfigJson").toString();
+                if (body.value("runtimeOverrideCommand").isString()) {
+                    const QString scopeKey = body.value("runtimeScopeKey").toString().trimmed();
+                    if (!scopeKey.isEmpty()) {
+                        storage_->saveLocalRuntimeOverride(LocalRuntimeOverride{scopeKey, body.value("runtimeOverrideCommand").toString().trimmed(), {}, {}});
+                    }
+                }
+                QString err;
+                const bool ok = PluginManager::updatePluginConfiguration(storage_.get(), pid, cfgJson, secJson, &err);
+                if (ok && toolLibrary_) toolLibrary_->refreshLibrary();
+                if (ok && pluginsPage_) pluginsPage_->refreshPlugins();
+                respond(ok ? 200 : 400, {{"ok", ok}, {"error", err}});
+                return;
+            }
+            if (act == "uninstall") {
+                const QString pid = body.value("id").toString().trimmed();
+                const bool rmData = body.value("removePluginData").toBool(false);
+                QString err;
+                const bool ok = PluginManager::uninstallPlugin(storage_.get(), dataDir_, pid, rmData, &err);
+                if (ok && toolLibrary_) toolLibrary_->refreshLibrary();
+                if (ok && pluginsPage_) pluginsPage_->refreshPlugins();
+                if (ok && agentStore_) agentStore_->refreshStore(activeThread_.workflowId);
+                respond(ok ? 200 : 400, {{"ok", ok}, {"error", err}});
+                return;
+            }
+            respond(400, {{"ok", false}, {"error", "action must be list|inspect|install_local|toggle|trust|reload|configure|uninstall"}});
             return;
         }
 
@@ -4256,6 +4478,10 @@ void MainWindow::applyCloudPulledStateToUi() {
         toolLibrary_->setGlobalApprovalPolicy(toolApprovalPolicy_);
         toolLibrary_->refreshLibrary();
     }
+    if (pluginsPage_) {
+        pluginsPage_->setWorkspaceRoot(resolveEffectiveWorkspace());
+        pluginsPage_->refreshPlugins();
+    }
     if (agentStore_ && agentStore_->isVisible()) {
         agentStore_->refreshStore(activeThread_.workflowId);
     }
@@ -4278,6 +4504,11 @@ void MainWindow::openAgentLibrary() {
 void MainWindow::openToolLibrary() {
     const bool alreadyOpen = (mainViewStack_ && mainViewStack_->currentWidget() == toolLibrary_);
     setToolLibraryOpen(!alreadyOpen);
+}
+
+void MainWindow::openPluginsPage(const QString& focusPluginId) {
+    const bool alreadyOpen = (mainViewStack_ && mainViewStack_->currentWidget() == pluginsPage_ && focusPluginId.isEmpty());
+    setPluginsPageOpen(!alreadyOpen, focusPluginId);
 }
 
 void MainWindow::pushUndoSnapshot() {
